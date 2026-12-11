@@ -1,0 +1,24 @@
+name: Bug report
+description: Report a reproducible problem with Pagivault
+title: "[Bug] "
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Pagivault version and Windows build
+      description: Include the installer or portable ZIP and the Windows build from winver.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Include a small redistributable fixture if needed. Keep private PDFs and metadata out of public reports.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and observed behavior
+    validations:
+      required: true

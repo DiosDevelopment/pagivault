@@ -1,0 +1,365 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+
+namespace Pagivault.Windows
+{
+    internal sealed class PageTextEditor
+    {
+        private sealed class Part
+        {
+            internal PdfValue Operand;
+            internal bool Array;
+        }
+
+        private sealed class Line
+        {
+            internal int Id;
+            internal TextEditFont Font;
+            internal double Size, FirstX, Baseline, EndX, Scale, Height;
+            internal RectangleF Bounds;
+            internal readonly List<Part> Parts = new List<Part>();
+            internal readonly StringBuilder Text = new StringBuilder();
+            internal string Replacement;
+            internal byte[] Bytes;
+        }
+
+        private struct Transform
+        {
+            internal double A, B, C, D, X, Y;
+            internal static Transform Identity { get { return new Transform { A = 1, D = 1 }; } }
+            internal Transform Then(Transform inner)
+            {
+                return new Transform { A = A * inner.A + C * inner.B, B = B * inner.A + D * inner.B,
+                    C = A * inner.C + C * inner.D, D = B * inner.C + D * inner.D,
+                    X = A * inner.X + C * inner.Y + X, Y = B * inner.X + D * inner.Y + Y };
+            }
+        }
+
+        private struct TextState
+        {
+            internal Transform Canvas;
+            internal TextEditFont Font;
+            internal double Size, Leading, Horizontal, CharacterSpacing, WordSpacing, Rise, Rendering;
+            internal bool Supported { get { return CharacterSpacing == 0 && WordSpacing == 0 && Rise == 0 &&
+                Rendering == 0 && Horizontal >= 10 && Horizontal <= 1000; } }
+        }
+
+        private readonly ClassicPdf source;
+        private readonly int page;
+        private readonly List<Line> lines = new List<Line>();
+        private readonly byte[] content;
+
+        internal PageTextEditor(ClassicPdf source, int page)
+        {
+            this.source = source;
+            this.page = page;
+            if (page < 0 || page >= source.Pages.Count) throw new InvalidDataException("Choose an existing PDF page.");
+            try
+            {
+                var dictionary = source.Resolve(source.Pages[page]);
+                PdfValue media = null, crop = null, resources = null, turn = null;
+                for (var node = dictionary; node != null; node = source.Dereference(node.Get("Parent")))
+                {
+                    if (node.Get("UserUnit") != null) return;
+                    if (turn == null) turn = source.Dereference(node.Get("Rotate"));
+                    if (crop == null) crop = source.Dereference(node.Get("CropBox"));
+                    if (media == null) media = source.Dereference(node.Get("MediaBox"));
+                    if (resources == null) resources = source.Dereference(node.Get("Resources"));
+                }
+                if (media == null || media.Items == null || media.Items.Count != 4 || media.Items[0].Real() != 0 || media.Items[1].Real() != 0) return;
+                if (turn != null && turn.Integer() % 360 != 0) return;
+                if (crop != null && (crop.Items == null || crop.Items.Count != 4 ||
+                    !crop.Items.Zip(media.Items, (a, b) => a.Real() == b.Real()).All(equal => equal))) return;
+                double width = media.Items[2].Real(), height = media.Items[3].Real();
+                if (!(width > 0 && width <= 14400 && height > 0 && height <= 14400)) return;
+                var fonts = resources == null ? null : source.Dereference(resources.Get("Font"));
+                if (fonts == null || fonts.Entries == null) return;
+                content = source.PageContentBytes(page);
+                if (content != null) Scan(fonts, width, height);
+            }
+            catch (InvalidDataException) { lines.Clear(); }
+        }
+
+        internal bool HasEdits { get { return lines.Any(line => line.Replacement != null); } }
+        internal IEnumerable<RectangleF> ChangedBounds { get { return lines.Where(line => line.Replacement != null).Select(line => line.Bounds); } }
+        internal IEnumerable<TextArea> Areas
+        {
+            get { return lines.Select(line => new TextArea { Id = line.Id, Text = line.Replacement ?? line.Text.ToString(),
+                X = line.Bounds.X, Y = line.Bounds.Y, Width = line.Bounds.Width, Height = line.Bounds.Height }); }
+        }
+
+        internal void Replace(int id, string value)
+        {
+            var line = lines.FirstOrDefault(item => item.Id == id);
+            if (line == null) throw new InvalidDataException("Choose a detected editable line.");
+            if (string.IsNullOrWhiteSpace(value) || value.Length > 200 || value.Any(char.IsControl))
+                throw new InvalidDataException("Enter a nonblank single line of up to 200 characters.");
+            var encoded = line.Font.Encode(value);
+            if (encoded == null) throw new InvalidDataException("The PDF's original font does not contain every character in the replacement.");
+            if (line.FirstX + line.Font.Advance(encoded, line.Size) * line.Scale > line.EndX + 0.01)
+                throw new InvalidDataException("The replacement is wider than the original line in the PDF font.");
+            line.Replacement = value == line.Text.ToString() ? null : value;
+            line.Bytes = encoded;
+        }
+
+        internal string Write(IDictionary<int, string> changes, ref int next, bool updatePage, out Action<ClassicPdf> verify)
+        {
+            if (next < 1 || next > 1000000) throw new InvalidDataException("The PDF has no supported object numbers for text editing.");
+            int number = next++;
+            string reference = number.ToString(CultureInfo.InvariantCulture) + " 0 R";
+            var raw = PdfSyntax.Bytes.GetString(content);
+            var output = new StringBuilder(raw.Length);
+            int cursor = 0;
+            foreach (var line in lines.Where(item => item.Replacement != null))
+                for (int i = 0; i < line.Parts.Count; i++)
+                {
+                    var part = line.Parts[i];
+                    output.Append(raw, cursor, part.Operand.Start - cursor);
+                    if (part.Array) output.Append('[');
+                    output.Append('<');
+                    if (i == 0) output.Append(BitConverter.ToString(line.Bytes).Replace("-", ""));
+                    output.Append('>');
+                    if (part.Array) output.Append(']');
+                    cursor = part.Operand.End;
+                }
+            output.Append(raw, cursor, raw.Length - cursor);
+            string edited = output.ToString();
+            changes.Add(number, "<< /Length " + edited.Length.ToString(CultureInfo.InvariantCulture) + " >>\nstream\n" + edited + "\nendstream");
+            if (updatePage)
+                changes[source.Pages[page].Number] = source.Replace(source.Resolve(source.Pages[page]), "Contents", reference);
+            var expected = PdfSyntax.Bytes.GetBytes(edited);
+            verify = reopened =>
+            {
+                if ((updatePage && !ClassicPdf.Same(reopened.Resolve(reopened.Pages[page]).Get("Contents"), ClassicPdf.Reference(number, 0))) ||
+                    !reopened.DecodedStream(ClassicPdf.Reference(number, 0), 2 * 1024 * 1024).SequenceEqual(expected))
+                    throw new InvalidDataException("The rewritten page text did not survive reopening.");
+            };
+            return reference;
+        }
+
+        private void Scan(PdfValue fonts, double width, double height)
+        {
+            var blocked = new HashSet<int>(PdfEdits.Flatten(source.Tags).Where(tag => tag.Page == page &&
+                tag.Dictionary.Get("ActualText") != null && tag.Mcid >= 0).Select(tag => tag.Mcid));
+            var syntax = new PdfSyntax(content, 0, content.Length);
+            var operands = new List<PdfValue>();
+            var graphics = new Stack<TextState>();
+            var marked = new Stack<bool>();
+            var knownFonts = new Dictionary<string, TextEditFont>();
+            var state = new TextState { Canvas = Transform.Identity, Horizontal = 100 };
+            var matrix = Transform.Identity;
+            Line line = null;
+            int id = 0;
+            bool eligible = false, independent = false, styleChanged = false;
+            double advance = 0;
+            Action finish = () =>
+            {
+                if (line != null && eligible && lines.Count < 160 && line.Parts.Count > 0 &&
+                    !string.IsNullOrWhiteSpace(line.Text.ToString())) AddIfOnPage(line, width, height);
+            };
+            Action begin = () =>
+            {
+                if (line == null || line.Parts.Count != 0 || !eligible) line = new Line { Id = ++id };
+                eligible = marked.Count == 0 || !marked.Peek();
+                styleChanged = false;
+            };
+            Action<double, double> move = (x, y) =>
+            {
+                if (line == null) throw Invalid();
+                if (y != 0)
+                {
+                    finish();
+                    begin();
+                }
+                var shift = Transform.Identity;
+                shift.X = x;
+                shift.Y = y;
+                matrix = matrix.Then(shift);
+                advance = 0;
+                independent = true;
+            };
+            while (syntax.Skip())
+            {
+                var value = syntax.Read();
+                if (value.Kind != "keyword")
+                {
+                    operands.Add(value);
+                    if (operands.Count > 32) throw Invalid();
+                    continue;
+                }
+                string op = value.Text;
+                switch (op)
+                {
+                    case "BI": throw Invalid();
+                    case "q": if (graphics.Count >= 48 || line != null) throw Invalid(); graphics.Push(state); break;
+                    case "Q": if (graphics.Count == 0 || line != null) throw Invalid(); state = graphics.Pop(); break;
+                    case "cm": if (line != null) throw Invalid(); state.Canvas = state.Canvas.Then(Matrix(operands)); break;
+                    case "BMC": case "BDC":
+                        if (marked.Count >= 48 || operands.Count != (op == "BMC" ? 1 : 2)) throw Invalid();
+                        var property = op == "BDC" ? operands[1] : null;
+                        var mcid = property == null ? null : property.Get("MCID");
+                        marked.Push((marked.Count > 0 && marked.Peek()) || operands[0].IsName("Artifact") ||
+                            (property != null && (property.Entries == null || property.Get("ActualText") != null)) ||
+                            (mcid != null && blocked.Contains(mcid.Integer())));
+                        if (line != null) eligible = false;
+                        break;
+                    case "EMC":
+                        if (marked.Count == 0) throw Invalid();
+                        marked.Pop();
+                        if (line != null) eligible = false;
+                        break;
+                    case "BT":
+                        if (line != null) throw Invalid();
+                        begin();
+                        matrix = Transform.Identity; advance = 0; independent = true;
+                        break;
+                    case "ET":
+                        if (line == null) throw Invalid();
+                        finish();
+                        line = null;
+                        break;
+                    case "Tf":
+                        if (line == null || operands.Count != 2 || operands[0].Kind != "name") throw Invalid();
+                        string name = operands[0].Text;
+                        TextEditFont font;
+                        if (!knownFonts.TryGetValue(name, out font))
+                        {
+                            try { font = TextEditFont.Open(source, fonts.Get(name)); }
+                            catch (InvalidDataException) { font = null; }
+                            knownFonts.Add(name, font);
+                        }
+                        state.Font = font;
+                        state.Size = operands[1].Real();
+                        break;
+                    case "Tm":
+                        if (line == null) throw Invalid();
+                        finish(); begin();
+                        matrix = Matrix(operands); advance = 0; independent = true;
+                        break;
+                    case "Td": case "TD":
+                        if (operands.Count != 2) throw Invalid();
+                        double dy = operands[1].Real();
+                        if (op == "TD") state.Leading = -dy;
+                        move(operands[0].Real(), dy);
+                        break;
+                    case "T*":
+                        move(0, -state.Leading);
+                        break;
+                    case "TL": case "Tz": case "Tr": case "Ts": case "Tc": case "Tw":
+                        if (operands.Count != 1) throw Invalid();
+                        double parameter = operands[0].Real();
+                        switch (op)
+                        {
+                            case "TL": state.Leading = parameter; break;
+                            case "Tz": state.Horizontal = parameter; break;
+                            case "Tr": state.Rendering = parameter; break;
+                            case "Ts": state.Rise = parameter; break;
+                            case "Tc": state.CharacterSpacing = parameter; break;
+                            case "Tw": state.WordSpacing = parameter; break;
+                        }
+                        if (op != "TL" && line != null && line.Parts.Count != 0) styleChanged = true;
+                        break;
+                    case "'": case "\"": case "Tj": case "TJ":
+                        if (line == null) throw Invalid();
+                        if (op == "'" || op == "\"") move(0, -state.Leading);
+                        if (op == "\"")
+                        {
+                            if (operands.Count != 3) throw Invalid();
+                            state.WordSpacing = operands[0].Real();
+                            state.CharacterSpacing = operands[1].Real();
+                        }
+                        else if (operands.Count != 1) throw Invalid();
+                        var origin = state.Canvas.Then(matrix);
+                        origin.A *= state.Horizontal / 100;
+                        bool supported = state.Supported && state.Font != null && state.Size >= 2 && state.Size <= 180 &&
+                            Math.Abs(origin.B) < 0.00001 && Math.Abs(origin.C) < 0.00001 && origin.A > 0 && origin.D > 0;
+                        var piece = operands[operands.Count - 1];
+                        bool accepted = eligible && supported && !styleChanged &&
+                            AddPart(line, state.Font, state.Size, origin, piece, op == "TJ", ref advance);
+                        if (!accepted && independent)
+                        {
+                            finish();
+                            begin();
+                            accepted = eligible && supported &&
+                                AddPart(line, state.Font, state.Size, origin, piece, op == "TJ", ref advance);
+                        }
+                        eligible = accepted;
+                        independent = false;
+                        break;
+                    case "g": case "rg": case "k": case "G": case "RG": case "K":
+                        if (line != null && line.Parts.Count != 0) styleChanged = true;
+                        break;
+                    default:
+                        if (line != null) { eligible = false; independent = false; }
+                        break;
+                }
+                operands.Clear();
+            }
+            if (line != null || graphics.Count != 0 || marked.Count != 0 || operands.Count != 0) throw Invalid();
+        }
+
+        private static bool AddPart(Line line, TextEditFont font, double size, Transform origin, PdfValue operand, bool array, ref double advance)
+        {
+            var items = array ? (IEnumerable<PdfValue>)operand.Items : new[] { operand };
+            if (items == null || line.Parts.Count >= 40) return false;
+            var text = new StringBuilder();
+            double length = 0;
+            foreach (var item in items)
+            {
+                if (array && item.Kind == "number")
+                {
+                    double spacing = -item.Real() / 1000;
+                    if (Math.Abs(spacing) > 0.35) return false;
+                    length += spacing * size;
+                }
+                else
+                {
+                    if (item.ByteString == null || item.ByteString.Length > 400) return false;
+                    string decoded = font.Decode(item.ByteString);
+                    if (decoded == null || decoded.Any(char.IsControl)) return false;
+                    text.Append(decoded);
+                    length += font.Advance(item.ByteString, size);
+                }
+            }
+            double x = origin.X + advance * origin.A;
+            double em = size * origin.D;
+            if (line.Parts.Count == 0)
+            {
+                line.Font = font; line.Size = size; line.Scale = origin.A;
+                line.FirstX = x; line.Baseline = origin.Y; line.Height = em;
+            }
+            else if (font != line.Font || size != line.Size || Math.Abs(origin.A - line.Scale) > 0.00001 ||
+                Math.Abs(em - line.Height) > 0.001 || Math.Abs(origin.Y - line.Baseline) > 0.01 ||
+                Math.Abs(x - line.EndX) > size * origin.A * 0.35) return false;
+            if (line.Text.Length + text.Length > 200 || length < 0) return false;
+            line.Parts.Add(new Part { Operand = operand, Array = array });
+            line.Text.Append(text);
+            line.EndX = x + length * origin.A;
+            advance += length;
+            return true;
+        }
+
+        private void AddIfOnPage(Line line, double width, double height)
+        {
+            double left = Math.Max(0, line.FirstX - line.Height * 0.13), right = Math.Min(width, line.EndX + line.Height * 0.15);
+            double top = Math.Max(0, height - line.Baseline - line.Height * 1.02), bottom = Math.Min(height, height - line.Baseline + line.Height * 0.32);
+            if (!(line.FirstX >= 0 && line.EndX <= width && right > left && bottom > top && line.EndX > line.FirstX)) return;
+            line.Bounds = RectangleF.FromLTRB((float)(left / width), (float)(top / height), (float)(right / width), (float)(bottom / height));
+            lines.Add(line);
+        }
+
+        private static Transform Matrix(IList<PdfValue> values)
+        {
+            if (values.Count != 6) throw Invalid();
+            return new Transform { A = values[0].Real(), B = values[1].Real(), C = values[2].Real(),
+                D = values[3].Real(), X = values[4].Real(), Y = values[5].Real() };
+        }
+
+        private static InvalidDataException Invalid() { return new InvalidDataException("Unsupported page text operators."); }
+    }
+}

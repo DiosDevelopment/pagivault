@@ -1,0 +1,79 @@
+Pagivault Source-Available License 1.0
+
+Copyright (c) 2026 Pagivault contributors
+Commercial licensing and redistribution permissions: dev653785@gmail.com
+
+1. Scope
+
+"Software" means Pagivault's first-party source code, binaries, accompanying
+documentation, test fixtures, and any portion of them. "Licensor" means the copyright holder
+or its authorized licensing representative for the material in question.
+Separately licensed third-party material remains subject to its own terms.
+
+2. Free rights
+
+Anyone may read and inspect the source code. Subject to these terms, the
+Licensor grants individuals acting for personal, nonbusiness purposes a
+nonexclusive, royalty-free license to install, run, copy, and privately modify
+the Software and to reuse any portion in private work.
+
+A person acting for a business, including a studio, company, or sole
+proprietor, may exercise those same rights for its internal business purposes
+while the business's total gross revenue for the preceding twelve months is
+USD 100,000 or less. This includes private integration of all or part of the
+source code into its internal software. The threshold uses total business
+revenue before expenses, including revenue unrelated to Pagivault. Convert
+other currencies to US dollars at reasonable exchange rates for the period.
+
+Employees and contractors act on behalf of the business benefiting from their
+use. A personal license does not cover that business use. The same rule
+applies when a business uses the Software through a contractor.
+
+3. Paid business use and source reuse
+
+A business above USD 100,000 in total gross revenue in the preceding twelve
+months must first contact dev653785@gmail.com, obtain a written commercial
+license from the Licensor, and pay the agreed one-time royalty before
+installing, running, modifying, incorporating, or otherwise using any part of
+the Software for its business. If a business crosses the threshold, its free
+business-use permission ends and it must obtain the commercial license and
+pay the one-time royalty before continuing business use. Reading and
+inspecting the source remains free.
+
+The amount and scope are agreed in writing. A quote, a request, or a payment by
+itself does not grant a commercial license. The commercial license applies to
+the named licensee and the uses specified in its written agreement.
+
+4. Sharing, rebranding, and sale
+
+You may link to official downloads. You may also share complete, unmodified
+official packages at no charge under the original Pagivault name, with this
+license and all notices intact. The recipient receives any applicable rights
+under these terms directly from the Licensor.
+
+Without express permission in a separate written agreement with the
+Licensor, you may not sell, license for a fee, or charge for access to the
+Software or copies of it, rebrand and redistribute it, distribute a modified
+version, or distribute a product containing any of its source or binaries.
+Charging for your own work created using an authorized copy of Pagivault is
+permitted. Your documents and your generated output remain yours. This
+license grants no rights to use Pagivault's name or marks beyond identifying
+and sharing an official package as permitted above.
+
+5. Notices and termination
+
+Keep this license and the applicable copyright and third-party notices with
+any permitted copy. Rights under this license end if you exceed the scope of
+your grant or breach these terms. Stop the affected use or distribution until
+you receive written permission from the Licensor. Any rights you have under
+mandatory law remain available. The Licensor reserves all rights not expressly
+granted.
+
+6. Warranty and liability
+
+To the extent permitted by law, the Software is provided as is, without
+express or implied warranties, including merchantability, fitness for a
+particular purpose, and noninfringement. To the extent permitted by law, the
+Licensor is not liable for claims, damages, or other liability arising out of
+the Software or its use. Nothing here limits rights or liabilities that
+applicable law does not allow the parties to exclude.

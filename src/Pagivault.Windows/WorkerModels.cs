@@ -1,0 +1,481 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+
+namespace Pagivault.Windows
+{
+    internal sealed class TagSnapshot
+    {
+        public TagSnapshot() { }
+        public int Number { get; set; }
+        public int Generation { get; set; }
+        public string Type { get; set; }
+        public string Role { get; set; }
+        public int Page { get; set; }
+        public int Mcid { get; set; }
+        public string Alt { get; set; }
+        public string ActualText { get; set; }
+        public string Dictionary { get; set; }
+        public string TableDetails { get; set; }
+        public TagSnapshot[] Children { get; set; }
+    }
+
+    internal sealed class DocumentSnapshot
+    {
+        public DocumentSnapshot() { }
+        public string Title { get; set; }
+        public string Language { get; set; }
+        public string Version { get; set; }
+        public string Catalog { get; set; }
+        public string InspectionError { get; set; }
+        public int PageCount { get; set; }
+        public TagSnapshot[] Tags { get; set; }
+    }
+
+    internal sealed class RegionSnapshot
+    {
+        public RegionSnapshot() { }
+        public int Number { get; set; }
+        public int Generation { get; set; }
+        public float X { get; set; }
+        public float Y { get; set; }
+        public float Width { get; set; }
+        public float Height { get; set; }
+    }
+
+    internal sealed class WorkerEdit
+    {
+        public WorkerEdit() { }
+        public string Kind { get; set; }
+        public int Number { get; set; }
+        public int Generation { get; set; }
+        public string Value { get; set; }
+        public int Step { get; set; }
+        public int Page { get; set; }
+        public double X { get; set; }
+        public double Y { get; set; }
+        public double Width { get; set; }
+        public double Height { get; set; }
+        public int PaperColor { get; set; }
+        internal bool IsReplacement { get { return Kind == "replace-text" || Kind == "ocr-replace" || Kind == "region-replace"; } }
+        internal bool IsVisual { get { return Kind == "note" || Kind == "box" || IsReplacement; } }
+    }
+
+    internal sealed class TextArea
+    {
+        public TextArea() { }
+        public int Id { get; set; }
+        public string Text { get; set; }
+        public float X { get; set; }
+        public float Y { get; set; }
+        public float Width { get; set; }
+        public float Height { get; set; }
+        public int PaperColor { get; set; }
+        internal bool FromOcr { get; set; }
+        internal RectangleF Bounds { get { return new RectangleF(X, Y, Width, Height); } }
+    }
+
+    internal sealed class DisplayOverlays
+    {
+        public DisplayOverlays() { }
+        public RegionSnapshot[] Tags { get; set; }
+        public TextArea[] Text { get; set; }
+        public double Zoom { get; set; }
+    }
+
+    internal sealed class WorkerRequest
+    {
+        public WorkerRequest() { }
+        public WorkerEdit[] Edits { get; set; }
+        public int Page { get; set; }
+        public int Width { get; set; }
+        public int Height { get; set; }
+        public double Zoom { get; set; }
+        public int Rotation { get; set; }
+        public int Count { get; set; }
+        public int Number { get; set; }
+        public int Generation { get; set; }
+        public string Format { get; set; }
+        public bool Visual { get; set; }
+        public bool CheckVisualDraft { get; set; }
+        public TextArea Region { get; set; }
+        public bool InitialView { get; set; }
+    }
+
+    internal sealed class WorkerText
+    {
+        public WorkerText() { }
+        public int ExitCode { get; set; }
+        public string Body { get; set; }
+    }
+
+    internal sealed class BatchSummary
+    {
+        public BatchSummary() { }
+        public int Review { get; set; }
+        public int Manual { get; set; }
+        public string[] Rules { get; set; }
+    }
+
+    internal sealed class ReportData
+    {
+        public ReportData() { }
+        public int Pages { get; set; }
+        public Finding[] Findings { get; set; }
+    }
+
+    internal sealed class ExportTextBlock
+    {
+        public ExportTextBlock() { }
+        public int Page { get; set; }
+        public string Role { get; set; }
+        public string Text { get; set; }
+    }
+
+    internal sealed class DisplayPage
+    {
+        internal Bitmap Image;
+        internal RegionSnapshot[] Regions;
+        internal TextArea[] TextAreas;
+        internal double Zoom;
+    }
+
+    internal static class WorkerWire
+    {
+        private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+
+        internal static string Text(byte[] result) { return Utf8.GetString(result); }
+        internal static byte[] Bytes(string value) { return Utf8.GetBytes(value); }
+        internal static byte[] Json(object value) { return Bytes(Cli.Json(value)); }
+
+        internal static T Deserialize<T>(string json)
+        {
+            return new JavaScriptSerializer { MaxJsonLength = DocumentWorker.ReplyLimit, RecursionLimit = 160 }.Deserialize<T>(json);
+        }
+
+        internal static async Task<T> Request<T>(string operation, WorkerRequest request, byte[] input, byte[] other, CancellationToken cancellation)
+        {
+            var packet = await DocumentWorker.Call(operation, Cli.Json(request ?? new WorkerRequest()), input, other, cancellation);
+            return Deserialize<T>(Text(packet));
+        }
+
+        internal static async Task<byte[]> Data(string operation, WorkerRequest request, byte[] input, CancellationToken cancellation)
+        {
+            return await DocumentWorker.Call(operation, Cli.Json(request ?? new WorkerRequest()), input, null, cancellation);
+        }
+    }
+
+    internal static class WireFrame
+    {
+        internal static byte[] Encode(Bitmap bitmap)
+        {
+            int width = bitmap.Width, height = bitmap.Height;
+            Validate(width, height);
+            var packet = new byte[width * height * 4 + 8];
+            Buffer.BlockCopy(BitConverter.GetBytes(width), 0, packet, 0, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(height), 0, packet, 4, 4);
+            var bounds = new Rectangle(0, 0, width, height);
+            using (var pixels = bitmap.Clone(bounds, PixelFormat.Format32bppArgb))
+            {
+                var data = pixels.LockBits(bounds, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    for (int y = 0; y < height; y++)
+                        Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), packet, 8 + y * width * 4, width * 4);
+                }
+                finally { pixels.UnlockBits(data); }
+            }
+            return packet;
+        }
+
+        internal static Bitmap Decode(byte[] packet)
+        {
+            if (packet.Length < 8) throw new InvalidDataException("The isolated worker returned an incomplete raster.");
+            int width = BitConverter.ToInt32(packet, 0), height = BitConverter.ToInt32(packet, 4);
+            Validate(width, height);
+            if (packet.Length != width * height * 4 + 8)
+                throw new InvalidDataException("The isolated worker returned an invalid raster length.");
+            var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            try
+            {
+                var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    for (int y = 0; y < height; y++)
+                        Marshal.Copy(packet, 8 + y * width * 4, IntPtr.Add(data.Scan0, y * data.Stride), width * 4);
+                }
+                finally { bitmap.UnlockBits(data); }
+                return bitmap;
+            }
+            catch { bitmap.Dispose(); throw; }
+        }
+
+        private static void Validate(int width, int height)
+        {
+            if (width < 1 || height < 1 || width > 16000 || height > 16000 || (long)width * height > 16000000)
+                throw new InvalidDataException("The isolated raster exceeds the pixel limit.");
+        }
+    }
+
+    internal sealed class SandboxDocument
+    {
+        private readonly byte[] source;
+        private readonly List<WorkerEdit> history = new List<WorkerEdit>();
+        private readonly Dictionary<int, TextArea[]> recognized = new Dictionary<int, TextArea[]>();
+        private int position;
+        internal DocumentSnapshot Snapshot { get; private set; }
+        internal int Count { get { return position; } }
+        internal bool CanRedo { get { return position < history.Count; } }
+
+        private SandboxDocument(byte[] source, DocumentSnapshot snapshot)
+        {
+            this.source = source;
+            Snapshot = snapshot;
+        }
+
+        internal static async Task<SandboxDocument> Open(byte[] bytes, CancellationToken cancellation)
+        {
+            var snapshot = await WorkerWire.Request<DocumentSnapshot>("snapshot", new WorkerRequest(), bytes, null, cancellation);
+            return new SandboxDocument(bytes, snapshot);
+        }
+
+        private WorkerRequest Current()
+        {
+            return new WorkerRequest { Edits = history.Take(position).ToArray() };
+        }
+
+        internal async Task<DisplayPage> Apply(WorkerEdit command, CancellationToken cancellation,
+            int previewPage = -1, double zoom = 1, int rotation = 0)
+        {
+            if (position >= 250) throw new InvalidDataException("The edit history exceeds its budget.");
+            var pending = history.Take(position).Concat(new[] { command }).ToArray();
+            var snapshot = await WorkerWire.Request<DocumentSnapshot>("snapshot", new WorkerRequest { Edits = pending }, source, null, cancellation);
+            var preview = command.IsVisual && previewPage >= 0
+                ? await Display(new WorkerRequest { Edits = pending,
+                    CheckVisualDraft = command.IsReplacement },
+                    previewPage, zoom, rotation, cancellation) : null;
+            if (CanRedo) history.RemoveRange(position, history.Count - position);
+            history.Add(command);
+            position++;
+            Snapshot = snapshot;
+            return preview;
+        }
+
+        internal async Task<DisplayPage> ChangeHistory(bool forward, CancellationToken cancellation,
+            int previewPage = -1, double zoom = 1, int rotation = 0)
+        {
+            int next = position + (forward ? 1 : -1);
+            if (next < 0 || next > history.Count) return null;
+            var events = history.Take(next).ToArray();
+            var snapshot = await WorkerWire.Request<DocumentSnapshot>("snapshot", new WorkerRequest { Edits = events }, source, null, cancellation);
+            var preview = previewPage >= 0 && history[Math.Min(position, next)].IsVisual
+                ? await Display(new WorkerRequest { Edits = events }, previewPage, zoom, rotation, cancellation) : null;
+            position = next;
+            Snapshot = snapshot;
+            return preview;
+        }
+
+        internal async Task<Bitmap> Render(int page, double zoom, int rotation, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = page;
+            request.Zoom = zoom;
+            request.Rotation = rotation;
+            var packet = await WorkerWire.Data("render", request, source, cancellation);
+            return WireFrame.Decode(packet);
+        }
+
+        internal Task<DisplayPage> Display(int page, double zoom, int rotation, CancellationToken cancellation, bool initial = false)
+        {
+            var request = Current();
+            request.InitialView = initial;
+            return Display(request, page, zoom, rotation, cancellation);
+        }
+
+        private async Task<DisplayPage> Display(WorkerRequest request, int page, double zoom, int rotation, CancellationToken cancellation)
+        {
+            request.Page = page;
+            request.Zoom = zoom;
+            request.Rotation = rotation;
+            var packet = await WorkerWire.Data("display", request, source, cancellation);
+            using (var bytes = new MemoryStream(packet, false))
+            using (var input = new BinaryReader(bytes))
+            {
+                int length = input.ReadInt32();
+                if (length <= 0 || length > 262144 || length >= bytes.Length - bytes.Position)
+                    throw new InvalidDataException("Invalid display frame from worker.");
+                var mapped = WorkerWire.Deserialize<DisplayOverlays>(WorkerWire.Text(input.ReadBytes(length)));
+                var image = WireFrame.Decode(input.ReadBytes((int)(bytes.Length - bytes.Position)));
+                if (mapped == null || !(mapped.Zoom > 0 && mapped.Zoom <= 5) ||
+                    mapped.Tags == null || mapped.Text == null || mapped.Tags.Length > 160 || mapped.Text.Length > 160 ||
+                    mapped.Tags.Any(region => region == null || !Inside(region.X, region.Y, region.Width, region.Height, image)) ||
+                    mapped.Text.Any(area => area == null || area.Id < 1 || string.IsNullOrWhiteSpace(area.Text) || area.Text.Length > 200 ||
+                        !Inside(area.X, area.Y, area.Width, area.Height, image)))
+                {
+                    image.Dispose();
+                    throw new InvalidDataException("Invalid overlay bounds from worker.");
+                }
+                return new DisplayPage { Image = image, Regions = mapped.Tags, TextAreas = mapped.Text, Zoom = mapped.Zoom };
+            }
+        }
+
+        private static bool Inside(float x, float y, float width, float height, Bitmap image)
+        {
+            return x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= image.Width + 1 && y + height <= image.Height + 1;
+        }
+
+        internal async Task<TextArea[]> RecognizeText(int page, CancellationToken cancellation)
+        {
+            TextArea[] cached;
+            if (recognized.TryGetValue(page, out cached)) return cached;
+            var areas = await WorkerWire.Request<TextArea[]>("ocr-text", new WorkerRequest { Page = page },
+                source, null, cancellation);
+            if (areas == null || areas.Length > 320 || areas.Select(area => area == null ? 0 : area.Id).Distinct().Count() != areas.Length ||
+                areas.Any(area => area == null || area.Id < 1 || string.IsNullOrWhiteSpace(area.Text) || area.Text.Length > 200 ||
+                    !(area.X >= 0 && area.Y >= 0 && area.Width > 0 && area.Height > 0 &&
+                      area.X + area.Width <= 1.000001f && area.Y + area.Height <= 1.000001f) ||
+                    area.PaperColor < 0 || area.PaperColor > 0xffffff))
+                throw new InvalidDataException("The worker returned invalid text recognition data.");
+            recognized.Add(page, areas);
+            return areas;
+        }
+
+        internal TextArea[] RecognizedAreas(int page)
+        {
+            TextArea[] areas;
+            return recognized.TryGetValue(page, out areas) ? areas : new TextArea[0];
+        }
+
+        internal WorkerEdit ScanReplacement(int page, int id, string value)
+        {
+            var area = RecognizedAreas(page).FirstOrDefault(item => item.Id == id);
+            if (area == null) throw new InvalidDataException("Choose an OCR text line on this page.");
+            return new WorkerEdit { Kind = "ocr-replace", Number = id, Page = page, Value = value,
+                X = area.X, Y = area.Y, Width = area.Width, Height = area.Height, PaperColor = area.PaperColor };
+        }
+
+        internal async Task<WorkerEdit> RegionReplacement(int page, RectangleF bounds, string value, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = page;
+            request.Region = new TextArea { X = bounds.X, Y = bounds.Y, Width = bounds.Width, Height = bounds.Height };
+            int paper = await WorkerWire.Request<int>("sample-page-region", request, source, null, cancellation);
+            if (paper < 0 || paper > 0xffffff) throw new InvalidDataException("Invalid paper color from the document worker.");
+            return new WorkerEdit { Kind = "region-replace", Page = page, Value = value,
+                X = bounds.X, Y = bounds.Y, Width = bounds.Width, Height = bounds.Height, PaperColor = paper };
+        }
+
+        internal async Task SaveOcrCopy(string destination, CancellationToken cancellation)
+        {
+            if (File.Exists(destination)) throw new IOException("Choose a new PDF output filename.");
+            var candidate = await WorkerWire.Data("ocr-copy", new WorkerRequest(), source, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            await VerifiedOutput.Publish(destination, candidate, verified =>
+            {
+                cancellation.ThrowIfCancellationRequested();
+                return Task.FromResult(0);
+            });
+        }
+
+        internal string RecognizedText(int page, TextArea original)
+        {
+            var edit = history.Take(position).LastOrDefault(item => item.Kind == "ocr-replace" && item.Page == page &&
+                item.Number == original.Id);
+            return edit == null ? original.Text : edit.Value;
+        }
+
+        internal async Task<Bitmap[]> Thumbnails(int firstPage, int count, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = firstPage;
+            request.Count = count;
+            var packet = await WorkerWire.Data("thumbnails", request, source, cancellation);
+            var snapshots = new List<Bitmap>();
+            try
+            {
+                using (var bytes = new MemoryStream(packet, false))
+                using (var input = new BinaryReader(bytes))
+                {
+                    int frames = input.ReadInt32();
+                    if (frames < 1 || frames > count || frames > 12)
+                        throw new InvalidDataException("Invalid thumbnail count from worker.");
+                    for (int i = 0; i < frames; i++)
+                    {
+                        int length = input.ReadInt32();
+                        if (length < 8 || length > 4 * 1024 * 1024 || length > bytes.Length - bytes.Position)
+                            throw new InvalidDataException("Invalid thumbnail frame from worker.");
+                        snapshots.Add(WireFrame.Decode(input.ReadBytes(length)));
+                    }
+                    if (bytes.Position != bytes.Length) throw new InvalidDataException("Unexpected thumbnail data.");
+                    return snapshots.ToArray();
+                }
+            }
+            catch
+            {
+                foreach (var snapshot in snapshots) snapshot.Dispose();
+                throw;
+            }
+        }
+
+        internal async Task<string> Text(string operation, CancellationToken cancellation, string format = null, int number = 0, int generation = 0)
+        {
+            var request = Current();
+            request.Format = format;
+            request.Number = number;
+            request.Generation = generation;
+            return WorkerWire.Text(await WorkerWire.Data(operation, request, source, cancellation));
+        }
+
+        internal Task<ReportData> Report(CancellationToken cancellation)
+        {
+            return WorkerWire.Request<ReportData>("report-data", Current(), source, null, cancellation);
+        }
+
+        internal Task<ExportTextBlock[]> ExportText(int page, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = page;
+            return WorkerWire.Request<ExportTextBlock[]>("export-text", request, source, null, cancellation);
+        }
+
+        internal async Task Save(string destination, CancellationToken cancellation)
+        {
+            await Publish("export", Current(), source, destination, cancellation);
+        }
+
+        internal static async Task<Bitmap> RenderFile(byte[] bytes, CancellationToken cancellation)
+        {
+            return WireFrame.Decode(await WorkerWire.Data("render", new WorkerRequest { InitialView = true }, bytes, cancellation));
+        }
+
+        internal static async Task Repair(string sourcePath, string destination, CancellationToken cancellation)
+        {
+            if (string.Equals(Path.GetFullPath(sourcePath), Path.GetFullPath(destination), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Choose a new destination separate from the source.");
+            var source = await Task.Run(() => ClassicPdf.ReadFile(sourcePath), cancellation);
+            await Publish("repair", new WorkerRequest(), source, destination, cancellation);
+        }
+
+        private static async Task Publish(string operation, WorkerRequest request, byte[] source, string path, CancellationToken cancellation)
+        {
+            if (File.Exists(path)) throw new IOException("Choose a new PDF output filename.");
+            var candidate = await WorkerWire.Data(operation, request, source, cancellation);
+            if (candidate.Length <= source.Length || !candidate.Take(source.Length).SequenceEqual(source))
+                throw new InvalidDataException("The worker output does not preserve the original bytes.");
+            cancellation.ThrowIfCancellationRequested();
+            await VerifiedOutput.Publish(path, candidate, bytes =>
+            {
+                cancellation.ThrowIfCancellationRequested();
+                return Task.FromResult(0);
+            });
+        }
+    }
+}

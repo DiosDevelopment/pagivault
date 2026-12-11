@@ -1,0 +1,5 @@
+pikepdf==10.18.4
+pypdfium2==5.15.2
+Pillow==13.0.0
+lxml==6.2.1
+packaging==26.4

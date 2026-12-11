@@ -1,0 +1,73 @@
+<h1 align="center">Pagivault</h1>
+
+<p align="center">A local Windows workbench for editing, inspecting, and exporting PDFs.</p>
+
+<p align="center">
+  <a href="https://github.com/DiosDevelopment/pagivault/releases/tag/v1.1.0"><strong>Download 1.1.0</strong></a> ·
+  <a href="docs/user-guide/standalone.md">User guide</a> ·
+  <a href="LICENSING.md">Licensing</a>
+</p>
+
+<p align="center">
+  <img src="docs/images/workbench.png" width="1080" alt="Pagivault editing scanned text and native PDF text on the same page, with separate amber and blue outlines">
+</p>
+
+## Download for Windows
+
+| Architecture | Per-user installer | Portable ZIP |
+| --- | --- | --- |
+| x64 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.1.0/Pagivault-1.1.0-Windows-x64.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.1.0/Pagivault-Windows-x64.zip) |
+| x86 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.1.0/Pagivault-1.1.0-Windows-x86.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.1.0/Pagivault-Windows-x86.zip) |
+
+Each package contains the desktop app, CLI, and license. The release includes SHA-256 checksums. The same packages are in [dist/](dist/). The binaries are unsigned.
+
+Use x64 on Windows 11 x64. The x86 build targets 32-bit Windows 10 22H2 and was verified as a 32-bit process on Windows 11 x64. Native 32-bit Windows 10 remains unverified. English OCR uses the Windows language component. [Installation and verification instructions](docs/user-guide/standalone.md)
+
+## What you can do
+
+- **Edit PDF text and scans.** Make original-font changes to supported text, use English OCR on rendered text, or draw a region and type a replacement.
+- **Inspect PDF structure.** Browse accessibility tags and objects, review findings, and make reversible edits to supported tags and metadata.
+- **Export and compare.** Export pages to PNG or JPEG and supported text to TXT, HTML, or editable DOCX. The CLI handles batch review, structural and raster comparisons, and targeted EOF repair.
+- **Save a verified copy.** Reopen staged edits and check the page appearance before publishing the new file. Document processing runs in a local Windows AppContainer.
+
+## Edit your first page
+
+1. Open a PDF and press **Ctrl+E**. Blue outlines show directly editable text. Amber outlines show text recognized through OCR.
+2. Click an outline and press **Enter** after editing. Press **Ctrl+Shift+R** to draw around an area that needs manual replacement.
+3. Choose **Save verified copy** to write a separate PDF.
+
+OCR and manual edits rebuild the selected area, so its appearance can change. If a document opens in **Viewing only** mode, choose **Make OCR copy** to start with an image-based copy. [Supported workflows and limits](docs/user-guide/standalone.md)
+
+## Build from source
+
+Use Windows with the .NET Framework C# compiler and the Windows SDK `Windows.winmd` metadata.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-windows.ps1 -OutputDirectory .\artifacts\verification -Desktop
+```
+
+Pass `-Architecture x86` to build or test the 32-bit version. Add `-Ocr` to the test command to run the OCR regression on a host with the Windows English recognizer. Build scripts write packages to `dist/`.
+
+<details>
+<summary>Python reference implementation</summary>
+
+The Python 3.14 workbench is a development reference. It uses its own environment and dependencies.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: -r requirements.txt
+.\.venv\Scripts\python.exe -m pagivault
+.\.venv\Scripts\python.exe -m unittest discover -v
+```
+
+See the [reference user guide](docs/user-guide/workbench.md).
+
+</details>
+
+## Licensing and project resources
+
+Pagivault uses a source-available license. Personal use and qualifying internal business use are free. Businesses above **USD 100,000 in gross revenue over the preceding twelve months** need a written commercial license and an agreed one-time royalty. Contact **dev653785@gmail.com** for commercial use or redistribution permission. [License](LICENSE) · [Licensing guide](LICENSING.md)
+
+[Changelog](CHANGELOG.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Report a problem](https://github.com/DiosDevelopment/pagivault/issues/new/choose) · [Security](SECURITY.md)

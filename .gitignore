@@ -1,0 +1,10 @@
+.venv/
+.wheels/
+.tools/
+artifacts/
+__pycache__/
+*.py[cod]
+build/
+dist/
+/IMPLEMENTATION_STATUS.md
+*.egg-info/

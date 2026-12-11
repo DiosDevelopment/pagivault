@@ -1,0 +1,58 @@
+name: Windows build and PDF checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  standalone-windows:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        architecture: [x64, x86]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run the standalone PDF gate
+        shell: powershell
+        run: |
+          $architecture = '${{ matrix.architecture }}'
+          & .\scripts\test-windows.ps1 -Architecture $architecture -OutputDirectory artifacts\windows-regression
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $toolsDirectory = if ($architecture -eq 'x64') { 'windows-tools' } else { 'windows-tools-x86' }
+          & ".\artifacts\$toolsDirectory\Pagivault.exe" --production-checks artifacts\windows-production
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\build-windows.ps1 -Architecture $architecture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\build-installer.ps1 -Architecture $architecture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\test-installer.ps1 -Architecture $architecture -Package "dist\Pagivault-1.1.0-Windows-$architecture.msi" -OutputDirectory artifacts\windows-installer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pagivault-standalone-windows-${{ matrix.architecture }}
+          path: |
+            dist/Pagivault-Windows-${{ matrix.architecture }}.zip
+            dist/Pagivault-Windows-${{ matrix.architecture }}.zip.sha256
+            dist/Pagivault-1.1.0-Windows-${{ matrix.architecture }}.msi
+            dist/Pagivault-1.1.0-Windows-${{ matrix.architecture }}.msi.sha256
+            artifacts/windows-regression/
+            artifacts/windows-production/
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: python -m pip install --only-binary=:all: -r requirements.txt
+      - run: python -m unittest discover -v
+      - run: python scripts/build.py
+      - run: python dist/pagivault.pyz --help
+      - run: python -m scripts.feasibility artifacts/gate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pagivault-windows-development
+          path: |
+            dist/pagivault.pyz
+            artifacts/gate/
