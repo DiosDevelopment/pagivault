@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/DiosDevelopment/pagivault/releases/tag/v1.1.0"><strong>Download 1.1.0</strong></a> ·
+  <a href="https://paypal.me/thatonefalcon"><img src="https://img.shields.io/badge/Love%20it%3F%20Support%20it%21-003087?style=for-the-badge&amp;logo=paypal&amp;logoColor=white" alt="Love it? Support it! via PayPal"></a> ·
   <a href="docs/user-guide/standalone.md">User guide</a> ·
   <a href="LICENSING.md">Licensing</a>
 </p>
