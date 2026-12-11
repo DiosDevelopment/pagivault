@@ -3,10 +3,10 @@
 <p align="center">A local Windows workbench for editing, inspecting, and exporting PDFs.</p>
 
 <p align="center">
-  <a href="https://github.com/DiosDevelopment/pagivault/releases/tag/v1.1.0"><strong>Download 1.1.0</strong></a> ·
-  <a href="https://paypal.me/thatonefalcon"><img src="https://img.shields.io/badge/Love%20it%3F%20Support%20it%21-003087?style=for-the-badge&amp;logo=paypal&amp;logoColor=white" alt="Love it? Support it! via PayPal"></a> ·
-  <a href="docs/user-guide/standalone.md">User guide</a> ·
-  <a href="LICENSING.md">Licensing</a>
+  <a href="https://github.com/DiosDevelopment/pagivault/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/Download%201.1.0-14675E?style=for-the-badge" alt="Download Pagivault 1.1.0"></a>&nbsp;
+  <a href="https://paypal.me/thatonefalcon"><img src="https://img.shields.io/badge/Love%20it%3F%20Support%20it%21-003087?style=for-the-badge&amp;logo=paypal&amp;logoColor=white" alt="Love it? Support it! via PayPal"></a>&nbsp;
+  <a href="docs/user-guide/standalone.md"><img src="https://img.shields.io/badge/User%20guide-304057?style=for-the-badge" alt="User guide"></a>&nbsp;
+  <a href="LICENSING.md"><img src="https://img.shields.io/badge/Licensing-304057?style=for-the-badge" alt="Licensing"></a>
 </p>
 
 <p align="center">
