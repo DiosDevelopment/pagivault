@@ -6,7 +6,7 @@
   <a href="https://github.com/DiosDevelopment/pagivault/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/Download%201.2.0-14675E?style=for-the-badge" alt="Download Pagivault 1.2.0"></a>&nbsp;
   <a href="https://paypal.me/thatonefalcon"><img src="https://img.shields.io/badge/Love%20it%3F%20Support%20it%21-003087?style=for-the-badge&amp;logo=paypal&amp;logoColor=white" alt="Love it? Support it! via PayPal"></a>&nbsp;
   <a href="docs/user-guide/standalone.md"><img src="https://img.shields.io/badge/User%20guide-304057?style=for-the-badge" alt="User guide"></a>&nbsp;
-  <a href="LICENSING.md"><img src="https://img.shields.io/badge/Licensing-304057?style=for-the-badge" alt="Licensing"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-304057?style=for-the-badge" alt="License"></a>
 </p>
 
 <p align="center">
@@ -68,8 +68,6 @@ See the [reference user guide](docs/user-guide/workbench.md).
 
 </details>
 
-## Licensing and project resources
+## Project resources
 
-Pagivault uses a source-available license. Personal use and qualifying internal business use are free. Businesses above **USD 100,000 in gross revenue over the preceding twelve months** need a written commercial license and an agreed one-time royalty. Contact **dev653785@gmail.com** for commercial use or redistribution permission. [License](LICENSE) · [Licensing guide](LICENSING.md)
-
-[Changelog](CHANGELOG.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Report a problem](https://github.com/DiosDevelopment/pagivault/issues/new/choose) · [Security](SECURITY.md)
+[License](LICENSE) · [Licensing guide](LICENSING.md) · [Changelog](CHANGELOG.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Report a problem](https://github.com/DiosDevelopment/pagivault/issues/new/choose) · [Security](SECURITY.md)
