@@ -27,6 +27,7 @@ namespace Pagivault.Windows
         internal string Role;
         internal int Page = -1;
         internal int Mcid = -1;
+        internal int? ClaimedMcid;
         internal readonly List<PdfTag> Children = new List<PdfTag>();
     }
 
@@ -47,12 +48,18 @@ namespace Pagivault.Windows
         private readonly Dictionary<int, PdfObject[]> objectStreams = new Dictionary<int, PdfObject[]>();
         private int decodedObjectBytes;
         private bool editingChecked;
-        private Dictionary<int, PdfValue> parentEntries;
+        private Dictionary<int, ParentTreeEntry> parentEntries;
         private Dictionary<int, int> pageParentKeys;
 
         private sealed class LinearizedLayout
         {
             internal int FirstXref, MainEntry, Length;
+        }
+
+        internal sealed class ParentTreeEntry
+        {
+            internal PdfValue Owners, Leaf;
+            internal int OwnersIndex;
         }
 
         internal static byte[] ReadFile(string path, FileShare share = FileShare.Read)
@@ -377,6 +384,39 @@ namespace Pagivault.Windows
                     yield return Reference(pair.Key, pair.Value.Generation);
         }
 
+        internal ObjectIndexPage BrowseObjects(int page)
+        {
+            var references = ObjectReferences().ToArray();
+            if (page < 0 || page > (references.Length - 1) / ObjectIndexPage.PageSize)
+                throw new InvalidDataException("Choose an existing object index page.");
+            return new ObjectIndexPage {
+                Page = page + 1, Total = references.Length,
+                Objects = references.Skip(page * ObjectIndexPage.PageSize).Take(ObjectIndexPage.PageSize)
+                    .Select(reference => DescribeEntry(reference, objects[reference.Number])).ToArray() };
+        }
+
+        internal object DescribeObject(PdfValue reference)
+        {
+            const int limit = 16000;
+            var entry = Entry(reference);
+            var value = entry.Value;
+            return new {
+                schemaVersion = 1, index = DescribeEntry(reference, entry), kind = value.Kind,
+                syntax = RawPrefix(value, limit), syntaxTruncated = value.End - value.Start > limit,
+                streamLength = entry.StreamOffset < 0 ? (int?)null : entry.StreamLength
+            };
+        }
+
+        private static ObjectIndexRow DescribeEntry(PdfValue reference, PdfObject entry)
+        {
+            bool compressed = entry.Container != 0;
+            return new ObjectIndexRow {
+                Number = reference.Number, Generation = reference.Generation,
+                ByteOffset = compressed ? (int?)null : entry.Offset,
+                ObjectStream = compressed ? (int?)entry.Container : null,
+                StreamIndex = compressed ? (int?)entry.ContainerIndex : null };
+        }
+
         internal PdfValue Dereference(PdfValue value)
         {
             return value != null && value.Kind == "reference" ? Resolve(value) : value;
@@ -387,9 +427,36 @@ namespace Pagivault.Windows
             return new PdfValue("reference", null, 0, 0) { Number = number, Generation = generation };
         }
 
+        internal static PdfValue[] ParseReferences(string input, int maximum)
+        {
+            if (string.IsNullOrWhiteSpace(input) || input.Length > 4096)
+                throw new InvalidDataException("Enter object numbers separated by commas.");
+            var parts = input.Split(',');
+            if (parts.Length > maximum) throw new InvalidDataException("Choose at most " + maximum + " object references.");
+            var references = new List<PdfValue>();
+            var unique = new HashSet<int>();
+            foreach (var part in parts)
+            {
+                var index = part.Split(':');
+                int number, generation = 0;
+                if (index.Length > 2 || !int.TryParse(index[0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out number) ||
+                    number < 1 || (index.Length == 2 && (!int.TryParse(index[1].Trim(), NumberStyles.None,
+                        CultureInfo.InvariantCulture, out generation) || generation > 65535)))
+                    throw new InvalidDataException("Use object numbers or number:generation references.");
+                if (!unique.Add(number)) throw new InvalidDataException("List each object only once.");
+                references.Add(Reference(number, generation));
+            }
+            return references.ToArray();
+        }
+
         internal string Raw(PdfValue value)
         {
-            return PdfSyntax.Bytes.GetString(value.Buffer, value.Start, value.End - value.Start);
+            return RawPrefix(value, int.MaxValue);
+        }
+
+        private static string RawPrefix(PdfValue value, int limit)
+        {
+            return PdfSyntax.Bytes.GetString(value.Buffer, value.Start, Math.Min(limit, value.End - value.Start));
         }
 
         private void ReadPages(PdfValue item, PdfValue parent, HashSet<int> seen, int depth)
@@ -418,6 +485,21 @@ namespace Pagivault.Windows
             return value.Items != null ? value.Items.ToArray() : new[] { value };
         }
 
+        internal bool CanUseStandardRole(PdfTag tag, string proposed)
+        {
+            if (tag.Dictionary.Get("NS") != null || structure == null || structure.Get("Namespaces") != null) return false;
+            var roleMap = Dereference(structure.Get("RoleMap"));
+            return roleMap == null || (roleMap.Entries != null &&
+                roleMap.Get(tag.Dictionary.Get("S").Text) == null && roleMap.Get(proposed) == null);
+        }
+
+        internal Dictionary<string, PdfValue> ReadStructureIds()
+        {
+            return PdfNameTree.Read(this, structure == null ? null : structure.Get("IDTree"));
+        }
+
+        internal PdfValue StructureRootReference { get { return Catalog.Get("StructTreeRoot"); } }
+
         private void ReadTags(PdfValue items, PdfValue parent, PdfValue page, List<PdfTag> results, int depth)
         {
             if (depth > 48 || tagIds.Count >= 10000)
@@ -442,8 +524,12 @@ namespace Pagivault.Windows
                     var mcid = marked.Kind == "number" ? marked :
                         (Named(marked.Get("Type"), "MCR") && marked.Get("Stm") == null && marked.Get("StmOwn") == null &&
                          (marked.Get("Pg") == null || Same(marked.Get("Pg"), currentPage)) ? marked.Get("MCID") : null);
-                    if (mcid != null && mcid.Integer() >= 0 && HasOwner(tag.Page, mcid.Integer(), item))
-                        tag.Mcid = mcid.Integer();
+                    if (mcid != null)
+                    {
+                        int claimed = mcid.Integer();
+                        tag.ClaimedMcid = claimed;
+                        if (claimed >= 0 && HasOwner(tag.Page, claimed, item)) tag.Mcid = claimed;
+                    }
                 }
                 results.Add(tag);
                 ReadTags(node.Get("K"), item, currentPage, tag.Children, depth + 1);
@@ -458,16 +544,69 @@ namespace Pagivault.Windows
             if (key < 0) return false;
             if (parentEntries == null) PrepareParentTree();
             int count;
-            PdfValue owners;
+            ParentTreeEntry entry;
             if (!pageParentKeys.TryGetValue(key, out count) || count != 1 ||
-                !parentEntries.TryGetValue(key, out owners)) return false;
-            owners = Dereference(owners);
+                !parentEntries.TryGetValue(key, out entry)) return false;
+            var owners = Dereference(entry.Owners);
             return owners.Items != null && mcid < owners.Items.Count && Same(owners.Items[mcid], owner);
+        }
+
+        internal ParentTreePage InspectParentTree(int page)
+        {
+            if (page < 0 || page >= Pages.Count) throw new InvalidDataException("Choose an existing page.");
+            var pageReference = Pages[page];
+            var keyValue = Resolve(pageReference).Get("StructParents");
+            int? key = keyValue == null ? (int?)null : keyValue.Integer();
+            var result = new ParentTreePage { Page = page + 1, PageObject = DocumentAnalysis.ObjectLabel(pageReference),
+                ParentKey = key, Associations = new ParentTreeAssociation[0] };
+            List<PdfValue> slots = null;
+            if (!key.HasValue) result.KeyStatus = "missing-page-key";
+            else if (key.Value < 0) result.KeyStatus = "invalid-page-key";
+            else if (structure == null || structure.Get("ParentTree") == null) result.KeyStatus = "missing-parent-tree";
+            else
+            {
+                if (parentEntries == null) PrepareParentTree();
+                ParentTreeEntry entry;
+                if (pageParentKeys[key.Value] > 1) result.KeyStatus = "shared-page-key";
+                else if (!parentEntries.TryGetValue(key.Value, out entry)) result.KeyStatus = "missing-number-tree-entry";
+                else
+                {
+                    slots = Dereference(entry.Owners).Items;
+                    result.KeyStatus = slots == null ? "invalid-owner-array" : "owner-array";
+                }
+            }
+            if (slots != null && slots.Count > 30000)
+                throw new InvalidDataException("The page ParentTree owner array exceeds the inspection budget.");
+            var claims = PdfEdits.Flatten(Tags).Where(tag => tag.Page == page && tag.ClaimedMcid.HasValue)
+                .ToLookup(tag => tag.ClaimedMcid.Value);
+            var populatedSlots = slots == null ? Enumerable.Empty<int>() :
+                Enumerable.Range(0, slots.Count).Where(index => slots[index].Kind != "null");
+            result.Associations = claims.Select(group => group.Key).Union(populatedSlots).OrderBy(value => value).Select(mcid =>
+            {
+                var owners = claims[mcid].Select(tag => tag.Reference).ToArray();
+                var slot = slots == null || mcid < 0 || mcid >= slots.Count ? null : slots[mcid];
+                var mapped = slot != null && slot.Kind == "reference" ? slot : null;
+                return new ParentTreeAssociation { Mcid = mcid, ClaimedOwners = owners.Select(DocumentAnalysis.ObjectLabel).ToArray(),
+                    MappedOwner = mapped == null ? null : DocumentAnalysis.ObjectLabel(mapped),
+                    Status = ParentAssociationStatus(mcid, owners, slot, mapped, slots != null) };
+            }).ToArray();
+            return result;
+        }
+
+        private static string ParentAssociationStatus(int mcid, PdfValue[] owners, PdfValue slot, PdfValue mapped, bool hasArray)
+        {
+            if (mcid < 0) return "invalid-claim";
+            if (owners.Length > 1) return "conflicting-claims";
+            if (!hasArray) return "unresolved-page-mapping";
+            if (slot != null && slot.Kind != "reference" && slot.Kind != "null") return "invalid-owner";
+            if (owners.Length == 0) return "unclaimed-slot";
+            if (mapped == null) return "missing-owner";
+            return Same(owners[0], mapped) ? "matched" : "different-owner";
         }
 
         private void PrepareParentTree()
         {
-            parentEntries = new Dictionary<int, PdfValue>();
+            parentEntries = new Dictionary<int, ParentTreeEntry>();
             pageParentKeys = new Dictionary<int, int>();
             foreach (var page in Pages)
             {
@@ -499,12 +638,77 @@ namespace Pagivault.Windows
                         int key = nums.Items[i].Integer();
                         if (key < 0 || parentEntries.ContainsKey(key) || parentEntries.Count >= 30000)
                             throw new InvalidDataException("Invalid or repeated PDF ParentTree keys.");
-                        parentEntries.Add(key, nums.Items[i + 1]);
+                        parentEntries.Add(key, new ParentTreeEntry { Owners = nums.Items[i + 1], OwnersIndex = i + 1,
+                            Leaf = item.Kind == "reference" && node.Get("Nums").Items != null ? item : null });
                     }
                 }
                 else if (kids != null && nums == null && kids.Items != null && kids.Items.Count + nodes.Count <= 10000)
                     foreach (var kid in kids.Items) nodes.Push(kid);
                 else throw new InvalidDataException("Malformed PDF ParentTree node.");
+            }
+        }
+
+        internal ParentTreeEntry FindMissingParentOwner(PdfTag tag)
+        {
+            if (tag.Page < 0 || tag.Mcid >= 0 || !tag.ClaimedMcid.HasValue || tag.ClaimedMcid.Value < 0)
+                throw new InvalidDataException("Choose a tag with one unresolved page MCID.");
+            var report = InspectParentTree(tag.Page);
+            var association = report.Associations.FirstOrDefault(item => item.Mcid == tag.ClaimedMcid.Value);
+            if (report.KeyStatus != "owner-array" || association == null || association.Status != "missing-owner")
+                throw new InvalidDataException("Only a single claimed MCID with a missing owner in an existing page array can be repaired.");
+            var entry = parentEntries[report.ParentKey.Value];
+            if (entry.Leaf == null || entry.Owners.Items == null || association.Mcid >= entry.Owners.Items.Count ||
+                entry.Owners.Items[association.Mcid].Kind != "null")
+                throw new InvalidDataException("Repair requires an explicit null slot in a direct owner array on an indirect number-tree leaf.");
+            RequireUnsharedParentKey(Pages[tag.Page], report.ParentKey.Value);
+            PageMarkedContent.RequireUniqueSequence(this, tag.Page, association.Mcid);
+            return entry;
+        }
+
+        private void RequireUnsharedParentKey(PdfValue page, int key)
+        {
+            foreach (var entry in ActiveValues())
+            {
+                if (entry.Item3.Entries == null) continue;
+                var single = entry.Item3.Get("StructParent");
+                var plural = entry.Item3.Get("StructParents");
+                if ((single != null && Dereference(single).Integer() == key) ||
+                    (plural != null && !(entry.Item2 == null && Same(entry.Item1, page)) && Dereference(plural).Integer() == key))
+                    throw new InvalidDataException("The page parent key is shared by another object.");
+            }
+        }
+
+        internal void RequireOnlyContainerLinks(PdfValue container, PdfValue parent, PdfValue child)
+        {
+            foreach (var entry in ActiveValues())
+            {
+                if (!Same(entry.Item3, container)) continue;
+                if ((Same(entry.Item1, parent) && entry.Item2 == "K") ||
+                    (Same(entry.Item1, child) && entry.Item2 == "P")) continue;
+                throw new InvalidDataException("An object outside the parent and child links also references this container.");
+            }
+        }
+
+        private IEnumerable<Tuple<PdfValue, string, PdfValue>> ActiveValues()
+        {
+            var pending = new Stack<Tuple<string, PdfValue>>();
+            int visited = 0;
+            foreach (var rootReference in ObjectReferences().Concat(new PdfValue[] { null }))
+            {
+                pending.Push(Tuple.Create<string, PdfValue>(null, rootReference == null ? Trailer : Resolve(rootReference)));
+                while (pending.Count > 0)
+                {
+                    var item = pending.Pop();
+                    if (++visited > 150000)
+                        throw new InvalidDataException("The active-object inspection exceeded its editing budget.");
+                    var value = item.Item2;
+                    yield return Tuple.Create(rootReference, item.Item1, value);
+                    if (value.Items != null)
+                        foreach (var child in value.Items) pending.Push(Tuple.Create(item.Item1, child));
+                    if (value.Entries == null) continue;
+                    foreach (var field in value.Entries)
+                        pending.Push(Tuple.Create(item.Item1 ?? field.Key, field.Value));
+                }
             }
         }
 

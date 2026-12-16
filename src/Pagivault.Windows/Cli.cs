@@ -15,7 +15,10 @@ namespace Pagivault.Windows
         internal static bool Handles(string command)
         {
             return new[] { "inspect", "structure", "validate", "batch", "diff", "privacy", "diagnose", "repair-eof", "suggest", "export", "mark",
-                "text-areas", "replace-text", "ocr-text", "replace-ocr-text", "make-ocr-copy", "--help" }.Contains(command);
+                "text-areas", "replace-text", "ocr-text", "replace-ocr-text", "make-ocr-copy", "objects", "object",
+                "compare-findings", "set-heading-level", "set-header-scope", "table-grid", "set-cell-span", "parent-tree", "repair-parent-owner",
+                "reparent-tag", "wrap-tag", "unwrap-tag", "set-cell-headers", "set-heading-levels", "orphan-tags",
+                "find-tag-type", "validate-profile", "semantic-preview", "export-semantic-html", "export-table", "--help" }.Contains(command);
         }
 
         internal static string Json(object value)
@@ -27,12 +30,33 @@ namespace Pagivault.Windows
         internal static void Help()
         {
             Console.WriteLine("Usage: Pagivault-Cli inspect|structure|validate <file.pdf>");
+            Console.WriteLine("       Pagivault-Cli objects <file.pdf> [index-page]");
+            Console.WriteLine("       Pagivault-Cli object <file.pdf> <object-number> [generation]");
+            Console.WriteLine("       Pagivault-Cli set-heading-level <file.pdf> <new.pdf> <object-number> <level> [generation]");
+            Console.WriteLine("       Pagivault-Cli set-heading-levels <file.pdf> <new.pdf> <level> <heading-list>");
+            Console.WriteLine("       Pagivault-Cli set-header-scope <file.pdf> <new.pdf> <object-number> Row|Column|Both [generation]");
+            Console.WriteLine("       Pagivault-Cli table-grid <file.pdf> <table-number> [generation]");
+            Console.WriteLine("       Pagivault-Cli export-table <file.pdf> <new.csv|new.xlsx> <table-number> [generation]");
+            Console.WriteLine("       Pagivault-Cli parent-tree <file.pdf> <page>");
+            Console.WriteLine("       Pagivault-Cli orphan-tags <file.pdf>");
+            Console.WriteLine("       Pagivault-Cli find-tag-type <file.pdf> <type-or-role>");
+            Console.WriteLine("       Pagivault-Cli repair-parent-owner <file.pdf> <new.pdf> <tag-number> [generation]");
+            Console.WriteLine("       Pagivault-Cli reparent-tag <file.pdf> <new.pdf> <tag-number> <parent-number> [tag-generation] [parent-generation]");
+            Console.WriteLine("       Pagivault-Cli wrap-tag <file.pdf> <new.pdf> <tag-number> Sect|Div [generation]");
+            Console.WriteLine("       Pagivault-Cli unwrap-tag <file.pdf> <new.pdf> <container-number> [generation]");
+            Console.WriteLine("       Pagivault-Cli set-cell-span <file.pdf> <new.pdf> <cell-number> <rows> <columns> [generation]");
+            Console.WriteLine("       Pagivault-Cli set-cell-headers <file.pdf> <new.pdf> <cell-number> <header-list> [generation]");
             Console.WriteLine("       Pagivault-Cli batch <directory>");
             Console.WriteLine("       Pagivault-Cli diff <before.pdf> <after.pdf> [--visual]");
+            Console.WriteLine("       Pagivault-Cli compare-findings <baseline.pdf> <current.pdf>");
+            Console.WriteLine("       Findings comparison exits 1 when a Review finding is introduced.");
             Console.WriteLine("       Pagivault-Cli privacy|diagnose <file.pdf>");
             Console.WriteLine("       Pagivault-Cli repair-eof <file.pdf> <new-file.pdf>");
             Console.WriteLine("       Pagivault-Cli suggest <file.pdf>");
             Console.WriteLine("       Pagivault-Cli validate <file.pdf> --output <report.json|report.md|report.html>");
+            Console.WriteLine("       Pagivault-Cli validate-profile <file.pdf> <policy.json>");
+            Console.WriteLine("       Pagivault-Cli semantic-preview <file.pdf>");
+            Console.WriteLine("       Pagivault-Cli export-semantic-html <file.pdf> <new.html>");
             Console.WriteLine("       Pagivault-Cli export <file.pdf> <new.png|jpg|txt|html|docx> [--page N]");
             Console.WriteLine("       Pagivault-Cli mark <file.pdf> <new.pdf> --page N --note X Y \"text\" | --box X Y WIDTH HEIGHT");
             Console.WriteLine("       Mark coordinates are percentages from the top-left of the page.");
@@ -63,11 +87,130 @@ namespace Pagivault.Windows
                 if (args.Length == 0 || (args.Length == 1 && args[0] == "--help")) { Help(); return 0; }
                 switch (args[0])
                 {
+                    case "objects":
+                        if (args.Length < 2 || args.Length > 3) break;
+                        var index = new WorkerRequest { Page = args.Length == 3 ? ReadPage(args[2]) : 0 };
+                        Console.WriteLine(WorkerWire.Text(await WorkerWire.Data("objects", index, ReadBytes(args[1]), cancellation)));
+                        return 0;
+                    case "parent-tree":
+                        if (args.Length != 3) break;
+                        var parentTreePage = new WorkerRequest { Page = ReadPage(args[2]) };
+                        Console.WriteLine(WorkerWire.Text(await WorkerWire.Data("parent-tree", parentTreePage, ReadBytes(args[1]), cancellation)));
+                        return 0;
+                    case "object":
+                    case "table-grid":
+                        if (args.Length < 3 || args.Length > 4) break;
+                        var selected = new WorkerRequest { Number = ReadObjectNumber(args[2]),
+                            Generation = args.Length == 4 ? ReadGeneration(args[3]) : 0 };
+                        string inspection = args[0] == "object" ? "object-json" : "table-grid";
+                        Console.WriteLine(WorkerWire.Text(await WorkerWire.Data(inspection, selected, ReadBytes(args[1]), cancellation)));
+                        return 0;
+                    case "set-heading-level":
+                    case "set-header-scope":
+                        if (args.Length < 5 || args.Length > 6 ||
+                            !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        bool headingEdit = args[0] == "set-heading-level";
+                        int level = 0;
+                        if (headingEdit && (!int.TryParse(args[4], NumberStyles.None, CultureInfo.InvariantCulture, out level) || level < 1 || level > 6))
+                            throw new InvalidDataException("Choose a heading level from 1 to 6.");
+                        var structureEdit = new WorkerEdit { Kind = headingEdit ? "heading-level" : "header-scope",
+                            Number = ReadObjectNumber(args[3]), Generation = args.Length == 6 ? ReadGeneration(args[5]) : 0,
+                            Step = level, Value = headingEdit ? null : args[4] };
+                        await SaveStructureEdit(args[1], args[2], structureEdit, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", number = structureEdit.Number, generation = structureEdit.Generation,
+                            level = headingEdit ? (int?)level : null, scope = structureEdit.Value }));
+                        return 0;
+                    case "set-heading-levels":
+                        if (args.Length != 5 || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        int bulkLevel;
+                        if (!int.TryParse(args[3], NumberStyles.None, CultureInfo.InvariantCulture, out bulkLevel) || bulkLevel < 1 || bulkLevel > 6)
+                            throw new InvalidDataException("Choose a heading level from 1 to 6.");
+                        var bulkHeadings = new WorkerEdit { Kind = "heading-batch", Step = bulkLevel, Value = args[4] };
+                        await SaveStructureEdit(args[1], args[2], bulkHeadings, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", level = bulkLevel }));
+                        return 0;
+                    case "set-cell-span":
+                        if (args.Length < 6 || args.Length > 7 ||
+                            !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var span = new WorkerEdit { Kind = "cell-span", Number = ReadObjectNumber(args[3]),
+                            RowSpan = ReadPage(args[4]) + 1, ColSpan = ReadPage(args[5]) + 1,
+                            Generation = args.Length == 7 ? ReadGeneration(args[6]) : 0 };
+                        await SaveStructureEdit(args[1], args[2], span, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", number = span.Number, generation = span.Generation,
+                            rowSpan = span.RowSpan, colSpan = span.ColSpan }));
+                        return 0;
+                    case "repair-parent-owner":
+                    case "unwrap-tag":
+                        if (args.Length < 4 || args.Length > 5 ||
+                            !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var parentOwner = new WorkerEdit { Kind = args[0] == "unwrap-tag" ? "unwrap-container" : "repair-parent-owner",
+                            Number = ReadObjectNumber(args[3]),
+                            Generation = args.Length == 5 ? ReadGeneration(args[4]) : 0 };
+                        await SaveStructureEdit(args[1], args[2], parentOwner, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", number = parentOwner.Number, generation = parentOwner.Generation }));
+                        return 0;
+                    case "reparent-tag":
+                        if (args.Length < 5 || args.Length > 7 ||
+                            !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var relocation = new WorkerEdit { Kind = "reparent-leaf", Number = ReadObjectNumber(args[3]),
+                            TargetNumber = ReadObjectNumber(args[4]), Generation = args.Length >= 6 ? ReadGeneration(args[5]) : 0,
+                            TargetGeneration = args.Length == 7 ? ReadGeneration(args[6]) : 0 };
+                        await SaveStructureEdit(args[1], args[2], relocation, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", number = relocation.Number, generation = relocation.Generation,
+                            parent = relocation.TargetNumber, parentGeneration = relocation.TargetGeneration }));
+                        return 0;
+                    case "wrap-tag":
+                        if (args.Length < 5 || args.Length > 6 ||
+                            !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var grouping = new WorkerEdit { Kind = "wrap-leaf", Number = ReadObjectNumber(args[3]),
+                            Value = args[4], Generation = args.Length == 6 ? ReadGeneration(args[5]) : 0 };
+                        await SaveStructureEdit(args[1], args[2], grouping, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", number = grouping.Number, generation = grouping.Generation, role = grouping.Value }));
+                        return 0;
+                    case "set-cell-headers":
+                        if (args.Length < 5 || args.Length > 6 ||
+                            !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var headers = new WorkerEdit { Kind = "cell-headers", Number = ReadObjectNumber(args[3]),
+                            Value = args[4], Generation = args.Length == 6 ? ReadGeneration(args[5]) : 0 };
+                        await SaveStructureEdit(args[1], args[2], headers, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", number = headers.Number, generation = headers.Generation }));
+                        return 0;
                     case "inspect":
                     case "structure":
                     case "suggest":
                         if (args.Length != 2) break;
                         Console.WriteLine(WorkerWire.Text(await WorkerWire.Data(args[0], null, ReadBytes(args[1]), cancellation)));
+                        return 0;
+                    case "orphan-tags":
+                        if (args.Length != 2) break;
+                        var orphans = await WorkerWire.Request<OrphanTagReport>("orphan-tags", null, ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(orphans));
+                        return orphans.Tags.Length > 0 || orphans.UnreadableObjects > 0 ? 1 : 0;
+                    case "find-tag-type":
+                        if (args.Length != 3) break;
+                        Console.WriteLine(WorkerWire.Text(await WorkerWire.Data("find-tag-type", new WorkerRequest { Format = args[2] },
+                            ReadBytes(args[1]), cancellation)));
+                        return 0;
+                    case "semantic-preview":
+                    case "export-semantic-html":
+                        bool semanticExport = args[0] == "export-semantic-html";
+                        if (args.Length != (semanticExport ? 3 : 2)) break;
+                        var semantic = await WorkerWire.Request<SemanticPreviewData>("semantic-preview", null, ReadBytes(args[1]), null, cancellation);
+                        if (semanticExport)
+                        {
+                            await SemanticPreview.Save(args[2], semantic, cancellation);
+                            Console.WriteLine(Json(new { status = "exported", file = Path.GetFileName(args[2]), notes = semantic.Notes }));
+                        }
+                        else Console.WriteLine(Json(new { readingOrder = semantic.ReadingOrder, notes = semantic.Notes, scope = SemanticPreview.Notice }));
+                        return 0;
+                    case "export-table":
+                        if (args.Length < 4 || args.Length > 5) break;
+                        var tableExport = await WorkerWire.Request<TableExportData>("export-table", new WorkerRequest {
+                            Number = ReadObjectNumber(args[3]), Generation = args.Length == 5 ? ReadGeneration(args[4]) : 0 },
+                            ReadBytes(args[1]), null, cancellation);
+                        await TableExport.Save(args[2], tableExport, cancellation);
+                        Console.WriteLine(Json(new { status = "exported", rows = tableExport.Rows, columns = tableExport.Columns,
+                            nestedTablesOmitted = tableExport.NestedTablesOmitted }));
                         return 0;
                     case "validate":
                         if (args.Length != 2 && (args.Length != 4 || args[2] != "--output")) break;
@@ -81,6 +224,12 @@ namespace Pagivault.Windows
                             ReadBytes(args[1]), null, cancellation);
                         Console.WriteLine(validation.Body);
                         return validation.ExitCode;
+                    case "validate-profile":
+                        if (args.Length != 3) break;
+                        var profile = await WorkerWire.Request<ProfileReview>("validate-profile", new WorkerRequest {
+                            Format = ReviewProfile.ReadFile(args[2]) }, ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(profile));
+                        return profile.Errors > 0 ? 1 : 0;
                     case "batch":
                         if (args.Length != 2) break;
                         return await Batch(args[1], cancellation);
@@ -90,6 +239,12 @@ namespace Pagivault.Windows
                             ReadBytes(args[1]), ReadBytes(args[2]), cancellation);
                         Console.WriteLine(difference.Body);
                         return difference.ExitCode;
+                    case "compare-findings":
+                        if (args.Length != 3) break;
+                        var delta = await WorkerWire.Request<FindingDelta>("compare-findings", null,
+                            ReadBytes(args[2]), ReadBytes(args[1]), cancellation);
+                        Console.WriteLine(Json(delta));
+                        return delta.Introduced.Any(row => row.Level == "Review") ? 1 : 0;
                     case "privacy":
                     case "diagnose":
                         if (args.Length != 2) break;
@@ -176,6 +331,29 @@ namespace Pagivault.Windows
         }
 
         private static byte[] ReadBytes(string path) { return ClassicPdf.ReadFile(path); }
+
+        private static async Task SaveStructureEdit(string source, string destination, WorkerEdit edit, CancellationToken cancellation)
+        {
+            var document = await SandboxDocument.Open(ReadBytes(source), cancellation);
+            await document.Apply(edit, cancellation);
+            await document.Save(destination, cancellation);
+        }
+
+        private static int ReadObjectNumber(string value)
+        {
+            int number;
+            if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out number) || number < 1)
+                throw new InvalidDataException("Enter a positive PDF object number.");
+            return number;
+        }
+
+        private static int ReadGeneration(string value)
+        {
+            int generation;
+            if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out generation) || generation > 65535)
+                throw new InvalidDataException("Enter an object generation from 0 to 65535.");
+            return generation;
+        }
 
         private static int ReadPage(string value)
         {
@@ -298,8 +476,8 @@ namespace Pagivault.Windows
         internal static async Task<WorkerText> Compare(ClassicPdf before, ClassicPdf after, bool visual)
         {
             var structureChanges = new List<object>();
-            var original = PdfEdits.Flatten(before.Tags).Select(TagProperties).ToArray();
-            var modified = PdfEdits.Flatten(after.Tags).Select(TagProperties).ToArray();
+            var original = PdfEdits.Flatten(before.Tags).Select(tag => TagProperties(before, tag)).ToArray();
+            var modified = PdfEdits.Flatten(after.Tags).Select(tag => TagProperties(after, tag)).ToArray();
             for (int i = 0; i < Math.Max(original.Length, modified.Length); i++)
             {
                 var left = i < original.Length ? original[i] : null;
@@ -342,12 +520,16 @@ namespace Pagivault.Windows
             using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(source)).Replace("-", "").ToLowerInvariant();
         }
 
-        private static object TagProperties(PdfTag tag)
+        private static object TagProperties(ClassicPdf pdf, PdfTag tag)
         {
             return new {
                 type = tag.Dictionary.Get("S").Text, role = tag.Role, page = tag.Page >= 0 ? tag.Page + 1 : (int?)null, marker = tag.Mcid,
                 childCount = tag.Children.Count, alt = DocumentAnalysis.Text(tag.Dictionary.Get("Alt")),
-                actualText = DocumentAnalysis.Text(tag.Dictionary.Get("ActualText"))
+                actualText = DocumentAnalysis.Text(tag.Dictionary.Get("ActualText")),
+                headerScope = DocumentAnalysis.HeaderScope(pdf, tag),
+                rowSpan = DocumentAnalysis.ReadTableSpan(pdf, tag, "RowSpan"),
+                colSpan = DocumentAnalysis.ReadTableSpan(pdf, tag, "ColSpan"),
+                headerIdentifiers = DocumentAnalysis.HeaderIdentifiers(pdf, tag)
             };
         }
     }

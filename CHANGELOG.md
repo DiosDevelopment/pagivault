@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- Added an active PDF object browser and JSON export for individual indirect objects.
+- Added tag search, category navigation, orphaned-tag reports, bulk heading edits, and verified moves, wraps, and unwrapping for supported structure tags.
+- Added page ParentTree inspection and verified repair for an unambiguous missing owner.
+- Added table grid inspection, header scope and span editing, and explicit header associations.
+- Added a tagged reading-order preview, semantic HTML export, and tagged table export to CSV and XLSX.
+- Added evidence navigation, findings comparison, and versioned local review profiles with severity and exclusion policies.
+
 ## 1.1.0
 
 - Prepared source-available terms for the first public distribution, with free personal use and a one-time commercial royalty for businesses above USD 100,000 in annual gross revenue.

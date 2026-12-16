@@ -215,9 +215,17 @@ namespace Pagivault.Windows
             switch (operation)
             {
                 case "export-text": return WorkerWire.Json(DocumentExport.Extract(current, request.Page));
+                case "semantic-preview": return WorkerWire.Json(SemanticPreview.Build(current));
                 case "snapshot": return WorkerWire.Json(Snapshot(current));
                 case "object": return WorkerWire.Bytes(Snippet(current.Raw(current.Resolve(ClassicPdf.Reference(request.Number, request.Generation))), 16000));
-                case "findings": return WorkerWire.Bytes(DocumentAnalysis.RenderFindings(current));
+                case "objects": return WorkerWire.Json(current.BrowseObjects(request.Page));
+                case "object-json": return WorkerWire.Json(current.DescribeObject(ClassicPdf.Reference(request.Number, request.Generation)));
+                case "table-grid": return WorkerWire.Json(TableGrid.Read(current, ClassicPdf.Reference(request.Number, request.Generation)));
+                case "export-table": return WorkerWire.Json(TableExport.Read(current, ClassicPdf.Reference(request.Number, request.Generation)));
+                case "parent-tree": return WorkerWire.Json(current.InspectParentTree(request.Page));
+                case "orphan-tags": return WorkerWire.Json(DocumentAnalysis.FindOrphanTags(current));
+                case "find-tag-type": return WorkerWire.Json(DocumentAnalysis.FindTagType(current, request.Format));
+                case "findings": return WorkerWire.Bytes(DocumentAnalysis.RenderFindings(DocumentAnalysis.Validate(current)));
                 case "search-text": return WorkerWire.Bytes(SearchText(current, request.Format));
                 case "report-data": return WorkerWire.Json(new ReportData {
                     Pages = current.Pages.Count, Findings = DocumentAnalysis.Validate(current).ToArray() });
@@ -234,6 +242,7 @@ namespace Pagivault.Windows
                 case "inspect": return WorkerWire.Json(Cli.Overview(current));
                 case "structure": return WorkerWire.Json(current.Tags.Select(Cli.Structure).ToArray());
                 case "validate": return WorkerWire.Json(Cli.Validation(current));
+                case "validate-profile": return WorkerWire.Json(ReviewProfile.Parse(request.Format).Evaluate(current));
                 case "batch-row":
                     var findings = DocumentAnalysis.Validate(current);
                     return WorkerWire.Json(new BatchSummary {
@@ -243,6 +252,7 @@ namespace Pagivault.Windows
                 case "suggest":
                     return WorkerWire.Json(new { scope = LocalSuggestions.Scope, suggestions = LocalSuggestions.Analyze(current) });
                 case "diff": return WorkerWire.Json(await Cli.Compare(current, new ClassicPdf(other), request.Visual));
+                case "compare-findings": return WorkerWire.Json(DocumentAnalysis.CompareFindings(new ClassicPdf(other), current));
                 default: throw new InvalidDataException("Unknown PDF worker operation.");
             }
         }
@@ -320,6 +330,17 @@ namespace Pagivault.Windows
                     journal.ReplacePageText(change);
                     continue;
                 }
+                if (change.Kind == "heading-batch")
+                {
+                    foreach (var reference in ClassicPdf.ParseReferences(change.Value, 100))
+                    {
+                        PdfTag heading;
+                        if (!tags.TryGetValue(reference.Number, out heading) || !ClassicPdf.Same(heading.Reference, reference))
+                            throw new InvalidDataException("A heading selection refers to an unresolved tag.");
+                        journal.HeadingLevel(heading, change.Step);
+                    }
+                    continue;
+                }
                 PdfTag tag;
                 if (!tags.TryGetValue(change.Number, out tag) || tag.Reference.Generation != change.Generation)
                     throw new InvalidDataException("Worker edit refers to an unresolved tag.");
@@ -327,6 +348,14 @@ namespace Pagivault.Windows
                 {
                     case "alt": journal.FigureAlt(tag, change.Value); break;
                     case "actual": journal.ActualText(tag, change.Value); break;
+                    case "heading-level": journal.HeadingLevel(tag, change.Step); break;
+                    case "header-scope": journal.HeaderScope(tag, change.Value); break;
+                    case "cell-span": journal.CellSpan(tag, change.RowSpan, change.ColSpan); break;
+                    case "cell-headers": journal.CellHeaders(tag, change.Value); break;
+                    case "repair-parent-owner": journal.RepairParentOwner(tag); break;
+                    case "reparent-leaf": journal.ReparentLeaf(tag, ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration)); break;
+                    case "wrap-leaf": journal.WrapLeaf(tag, change.Value); break;
+                    case "unwrap-container": journal.UnwrapContainer(tag); break;
                     case "move": journal.Move(tag, change.Step); break;
                     default: throw new InvalidDataException("Unknown PDF worker edit.");
                 }
@@ -356,6 +385,9 @@ namespace Pagivault.Windows
                 ActualText = Snippet(DocumentAnalysis.Text(tag.Dictionary.Get("ActualText")), 4096),
                 Dictionary = Snippet(document.Raw(tag.Dictionary), 3000),
                 TableDetails = DocumentAnalysis.TableDetails(document, tag),
+                HeaderScope = DocumentAnalysis.HeaderScope(document, tag),
+                RowSpan = DocumentAnalysis.ReadTableSpan(document, tag, "RowSpan"),
+                ColSpan = DocumentAnalysis.ReadTableSpan(document, tag, "ColSpan"),
                 Children = tag.Children.Select(child => Tag(document, child)).ToArray()
             };
         }

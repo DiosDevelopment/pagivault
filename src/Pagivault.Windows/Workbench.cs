@@ -31,6 +31,11 @@ namespace Pagivault.Windows
             BorderStyle = BorderStyle.None, ScrollBars = ScrollBars.Vertical, WordWrap = true,
             AccessibleName = "PDF inspection details" };
         private readonly TextBox query = new TextBox { Width = 75, AccessibleName = "PDF object number" };
+        private readonly Panel findingsPanel = new Panel { Dock = DockStyle.Top, Height = 155, Visible = false, Tag = "pane" };
+        private readonly ListBox findingsList = new ListBox { Dock = DockStyle.Fill, FormattingEnabled = true,
+            IntegralHeight = false, AccessibleName = "Accessibility findings" };
+        private readonly Button findingTarget = new Button { Text = "Go to evidence", Dock = DockStyle.Bottom, Height = 28,
+            Enabled = false, AccessibleName = "Go to selected finding evidence" };
         private readonly ToolStripStatusLabel status = new ToolStripStatusLabel("Open a PDF document.");
         private readonly ToolStripStatusLabel documentState = new ToolStripStatusLabel();
         private readonly ToolStripLabel position = new ToolStripLabel();
@@ -65,6 +70,7 @@ namespace Pagivault.Windows
         private readonly RecentDocuments recent;
         private DocumentTab activeTab;
         private bool changingTab;
+        private bool choosingTag;
         private SandboxDocument document;
         private string sourcePath;
         private TagSnapshot selected;
@@ -107,7 +113,7 @@ namespace Pagivault.Windows
             tree.AfterSelect += async delegate
             {
                 selected = tree.SelectedNode == null ? null : tree.SelectedNode.Tag as TagSnapshot;
-                if (document != null && !busy) await UpdateSelection();
+                if (document != null && !busy && !choosingTag) await UpdateSelection();
             };
             var structure = new Panel { Dock = DockStyle.Fill, Padding = new Padding(10, 0, 9, 0), Tag = "pane" };
             structure.Controls.Add(tree);
@@ -164,6 +170,30 @@ namespace Pagivault.Windows
             inspectorTools.Controls.Add(overview);
             var detailPane = new Panel { Dock = DockStyle.Fill, Padding = new Padding(10, 9, 0, 2), Tag = "inset" };
             detailPane.Controls.Add(details);
+            findingsPanel.Controls.Add(findingsList);
+            findingsPanel.Controls.Add(findingTarget);
+            detailPane.Controls.Add(findingsPanel);
+            findingsList.Format += delegate(object sender, ListControlConvertEventArgs e)
+            {
+                var finding = (Finding)e.ListItem;
+                e.Value = finding.Level + " · " + finding.Rule +
+                    (finding.Page.HasValue ? " · Page " + finding.Page.Value : "");
+            };
+            findingsList.SelectedIndexChanged += delegate
+            {
+                var finding = findingsList.SelectedItem as Finding;
+                findingTarget.Enabled = finding != null && (finding.Object != null || finding.Page.HasValue);
+                if (finding != null)
+                    details.Text = DocumentAnalysis.RenderFinding(finding) + Environment.NewLine + Environment.NewLine + Reports.Scope;
+            };
+            findingTarget.Click += async delegate { await NavigateFinding(); };
+            findingsList.DoubleClick += async delegate { await NavigateFinding(); };
+            findingsList.KeyDown += async delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode != Keys.Enter) return;
+                e.SuppressKeyPress = true;
+                await NavigateFinding();
+            };
             inspector.Controls.Add(detailPane);
             inspector.Controls.Add(inspectorTools);
             inspector.Controls.Add(SectionHeader("Inspector", inspectorInfo));
@@ -296,6 +326,7 @@ namespace Pagivault.Windows
             file.DropDownItems.Add(recentMenu);
             AddMenu(file, "&Save verified copy", SaveChanges, Keys.Control | Keys.Shift | Keys.S);
             AddMenu(file, "Export &report", SaveReport);
+            AddMenu(file, "Export semantic &HTML…", ExportSemanticHtml);
             AddMenu(file, "&Export as…", ExportDocument);
             AddMenu(file, "Make an &OCR editing copy…", MakeOcrCopy);
             AddMenu(file, "&Close document", CloseTab, Keys.Control | Keys.W);
@@ -306,6 +337,15 @@ namespace Pagivault.Windows
             AddMenu(edits, "&Replace text in area…", () => ArmPageTool("region"), Keys.Control | Keys.Shift | Keys.R);
             edits.DropDownItems.Add(new ToolStripSeparator());
             AddMenu(edits, "Figure &description", EditFigure);
+            AddMenu(edits, "Change &heading level…", EditHeadingLevel);
+            AddMenu(edits, "Change multiple heading levels…", EditHeadingLevels);
+            AddMenu(edits, "Change table header &scope…", EditHeaderScope);
+            AddMenu(edits, "Change table cell &span…", EditCellSpan);
+            AddMenu(edits, "Assign table &headers…", EditCellHeaders);
+            AddMenu(edits, "Restore missing ParentTree &owner", RepairParentOwner);
+            AddMenu(edits, "Move tag to a &container…", ReparentStructureLeaf);
+            AddMenu(edits, "Wrap tag in a new container…", WrapStructureLeaf);
+            AddMenu(edits, "Unwrap single-child container", UnwrapStructureContainer);
             AddMenu(edits, "Tag replacement text (&ActualText)", EditActualText);
             AddMenu(edits, "Document &language", EditLanguage);
             AddMenu(edits, "Move tag &earlier", () => MoveSelection(-1));
@@ -321,17 +361,42 @@ namespace Pagivault.Windows
             AddMenu(view, "&Go to page", GoToPage, Keys.Control | Keys.G);
             AddMenu(view, "Find in tagged &text", Search, Keys.Control | Keys.F);
             AddMenu(view, "Page thum&bnails", ShowThumbnails);
+            AddMenu(view, "Expand or collapse &structure by category…", ChooseStructureCategory);
+            AddMenu(view, "Find tag &type…", FindStructureTagType);
+            var jump = new ToolStripMenuItem("Go to tagged &element");
+            foreach (string category in new[] { "Headings", "Links", "Tables", "Form fields" })
+            {
+                string label = category;
+                AddMenu(jump, label + "…", () => ChooseStructureTag(label));
+            }
+            view.DropDownItems.Add(jump);
+            AddMenu(view, "Preview tagged &reading order", PreviewSemanticReadingOrder);
             AddMenu(view, "Fit &page", () => FitPage(false));
             AddMenu(view, "Fit &width", () => FitPage(true));
             AddMenu(view, "&Rotate page", () => Navigate(page, zoom, (rotation + 90) % 360));
             menu.Items.Add(view);
             var assist = new ToolStripMenuItem("&Tools");
+            AddMenu(assist, "Browse PDF &objects…", BrowsePdfObjects);
+            AddMenu(assist, "Inspect table &grid", InspectTableGrid);
+            AddMenu(assist, "Export tagged table…", ExportTaggedTable);
+            AddMenu(assist, "Inspect page &ParentTree", InspectPageParentTree);
+            AddMenu(assist, "Find orphaned structure tags", InspectOrphanTags);
+            AddMenu(assist, "&Compare accessibility findings…", PickFindingsBaseline);
+            AddMenu(assist, "Run accessibility &review profile…", PickReviewProfile);
             AddMenu(assist, "Privacy &inspection", ShowPrivacy);
             AddMenu(assist, "Local &suggestions", ShowSuggestions);
             AddMenu(assist, "Restore missing &EOF marker", RepairEof);
             menu.Items.Add(assist);
             var context = new ContextMenuStrip();
             AddMenu(context.Items, "Figure description", EditFigure);
+            AddMenu(context.Items, "Change heading level…", EditHeadingLevel);
+            AddMenu(context.Items, "Change table header scope…", EditHeaderScope);
+            AddMenu(context.Items, "Change table cell span…", EditCellSpan);
+            AddMenu(context.Items, "Assign table headers…", EditCellHeaders);
+            AddMenu(context.Items, "Restore missing ParentTree owner", RepairParentOwner);
+            AddMenu(context.Items, "Move tag to a container…", ReparentStructureLeaf);
+            AddMenu(context.Items, "Wrap tag in a new container…", WrapStructureLeaf);
+            AddMenu(context.Items, "Unwrap single-child container", UnwrapStructureContainer);
             AddMenu(context.Items, "Tag replacement text (ActualText)", EditActualText);
             context.Items.Add(new ToolStripSeparator());
             AddMenu(context.Items, "Move tag earlier", () => MoveSelection(-1));
@@ -585,6 +650,7 @@ namespace Pagivault.Windows
             viewerTools.Enabled = available;
             bool inspectable = available && CanInspect;
             inspectorTools.Enabled = inspectable;
+            findingsPanel.Enabled = inspectable;
             editMenu.Enabled = inspectable;
             findButton.Enabled = inspectable;
             welcomeOpen.Enabled = !busy;
@@ -599,6 +665,8 @@ namespace Pagivault.Windows
 
         private void SetDetails(string heading, string body)
         {
+            findingsPanel.Visible = false;
+            if (findingsList.Items.Count != 0) findingsList.Items.Clear();
             inspectorInfo.Text = heading;
             details.Text = body;
         }
@@ -839,6 +907,7 @@ namespace Pagivault.Windows
             {
                 var nodes = document.Snapshot.Tags.Select(Node).ToArray();
                 tree.Nodes.Clear();
+                selected = null;
                 tree.Nodes.AddRange(nodes);
                 int tagCount = Nodes(tree.Nodes).Count();
                 structureInfo.Text = !CanInspect ? "Unavailable in viewing mode" :
@@ -855,6 +924,155 @@ namespace Pagivault.Windows
                 }
             }
             finally { tree.EndUpdate(); }
+        }
+
+        private async Task ChooseStructureCategory()
+        {
+            if (busy || !CanInspect) return;
+            if (tree.Nodes.Count == 0)
+            {
+                status.Text = "This PDF has no resolved structure tags.";
+                return;
+            }
+            string[] categories = { "Headings", "Tables", "Lists", "Figures", "Links", "Form fields", "Sections", "All tags" };
+            using (var dialog = new Form { Text = "Structure category", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(356, 95), FormBorderStyle = FormBorderStyle.FixedDialog, Font = Font,
+                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false })
+            {
+                var category = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Structure category",
+                    Width = 330, Location = new Point(12, 12) };
+                category.Items.AddRange(categories);
+                category.SelectedIndex = 0;
+                var expand = new Button { Text = "&Expand matches", Size = new Size(113, 28),
+                    Location = new Point(12, 51), DialogResult = DialogResult.Yes };
+                var collapse = new Button { Text = "&Collapse matches", Size = new Size(117, 28),
+                    Location = new Point(133, 51), DialogResult = DialogResult.No };
+                var cancelChoice = new Button { Text = "Cancel", Size = new Size(81, 28),
+                    Location = new Point(258, 51), DialogResult = DialogResult.Cancel };
+                dialog.Controls.AddRange(new Control[] { category, expand, collapse, cancelChoice });
+                dialog.AcceptButton = expand;
+                dialog.CancelButton = cancelChoice;
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                var choice = dialog.ShowDialog(this);
+                if (choice != DialogResult.Yes && choice != DialogResult.No) return;
+                string label = (string)category.SelectedItem;
+                await Perform("Updating the structure tree…", () =>
+                {
+                    ChangeStructureCategory(label, choice == DialogResult.Yes);
+                    return Task.FromResult(0);
+                });
+            }
+            if (selected != null) await UpdateSelection();
+        }
+
+        private void ChangeStructureCategory(string category, bool expand)
+        {
+            var matches = Nodes(tree.Nodes).Where(node => MatchesCategory(((TagSnapshot)node.Tag).Role, category)).ToArray();
+            tree.BeginUpdate();
+            try
+            {
+                foreach (var node in matches)
+                {
+                    if (!expand)
+                    {
+                        if (node.IsExpanded) node.Collapse();
+                        continue;
+                    }
+                    for (var ancestor = node.Parent; ancestor != null; ancestor = ancestor.Parent) ancestor.Expand();
+                    node.ExpandAll();
+                }
+            }
+            finally { tree.EndUpdate(); }
+            status.Text = matches.Length == 0 ? "No " + category.ToLowerInvariant() + " tags were resolved." :
+                (expand ? "Expanded " : "Collapsed ") + matches.Length + " matching tag(s).";
+        }
+
+        private static bool MatchesCategory(string role, string category)
+        {
+            switch (category)
+            {
+                case "Headings": return role == "H" || PdfEdits.IsHeading(role);
+                case "Tables": return role == "Table";
+                case "Lists": return role == "L";
+                case "Figures": return role == "Figure";
+                case "Links": return role == "Link";
+                case "Form fields": return role == "Form";
+                case "Sections": return role == "Part" || role == "Sect" || role == "Div";
+                default: return category == "All tags";
+            }
+        }
+
+        private async Task FindStructureTagType()
+        {
+            if (busy || !CanInspect) return;
+            string input = Prompt("Find tag type or mapped role", null, 1024);
+            if (string.IsNullOrWhiteSpace(input) || input.Trim() == "/") return;
+            string query = DocumentAnalysis.TagTypeQuery(input);
+            var matches = Nodes(tree.Nodes).Where(node =>
+            {
+                var tag = (TagSnapshot)node.Tag;
+                return DocumentAnalysis.MatchesTagType(tag.Type, tag.Role, query);
+            }).ToArray();
+            if (matches.Length == 0)
+            {
+                status.Text = "No structure tag matched /" + query + ".";
+                return;
+            }
+            await PickStructureTag(matches, "Matching structure tags");
+        }
+
+        private async Task ChooseStructureTag(string category)
+        {
+            if (busy || !CanInspect) return;
+            var matches = Nodes(tree.Nodes).Where(node => MatchesCategory(((TagSnapshot)node.Tag).Role, category)).ToArray();
+            if (matches.Length == 0)
+            {
+                status.Text = "No tagged " + category.ToLowerInvariant() + " were resolved.";
+                return;
+            }
+            await PickStructureTag(matches, "Tagged " + category.ToLowerInvariant());
+        }
+
+        private async Task PickStructureTag(TreeNode[] matches, string title)
+        {
+            TreeNode found;
+            using (var dialog = new Form { Text = title, StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(470, 300), MinimumSize = new Size(390, 210), Font = Font, ShowInTaskbar = false })
+            {
+                var choices = new ListBox { Dock = DockStyle.Fill, AccessibleName = "Matching structure tags",
+                    IntegralHeight = false, FormattingEnabled = true };
+                choices.Format += (sender, args) =>
+                {
+                    var tag = (TagSnapshot)((TreeNode)args.ListItem).Tag;
+                    args.Value = "/" + tag.Type + (tag.Type == tag.Role ? "" : " → /" + tag.Role) + "  ·  " +
+                        tag.Number + " " + tag.Generation + " R" + (tag.Page < 0 ? "" : "  ·  Page " + (tag.Page + 1));
+                };
+                choices.Items.AddRange(matches);
+                choices.SelectedIndex = 0;
+                var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 45, Padding = new Padding(6) };
+                var go = new Button { Text = "Go to tag", AutoSize = true, DialogResult = DialogResult.OK };
+                var cancelChoice = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+                footer.Controls.AddRange(new Control[] { go, cancelChoice });
+                dialog.Controls.Add(choices);
+                dialog.Controls.Add(footer);
+                dialog.AcceptButton = go;
+                dialog.CancelButton = cancelChoice;
+                choices.DoubleClick += delegate { go.PerformClick(); };
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                found = choices.SelectedItem as TreeNode;
+            }
+            if (found == null) return;
+            choosingTag = true;
+            try
+            {
+                tree.SelectedNode = found;
+                found.EnsureVisible();
+            }
+            finally { choosingTag = false; }
+            await UpdateSelection();
         }
 
         private static bool Same(TagSnapshot tag, int number, int generation)
@@ -1283,13 +1501,201 @@ namespace Pagivault.Windows
             });
         }
 
+        private async Task BrowsePdfObjects()
+        {
+            if (busy || document == null) return;
+            if (!CanInspect)
+            {
+                status.Text = "Object browsing requires a PDF with inspectable structure.";
+                return;
+            }
+            ObjectIndexPage index = null;
+            await Perform("Reading the PDF object index…", async delegate { index = await document.BrowseObjects(0, Token); });
+            if (index == null) return;
+
+            ObjectIndexRow selected = null;
+            using (var lifetime = new CancellationTokenSource())
+            using (var dialog = new Form { Text = "PDF object browser", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(550, 360), MinimumSize = new Size(480, 265), Font = Font, ShowInTaskbar = false })
+            {
+                var list = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
+                    MultiSelect = false, AccessibleName = "Active PDF indirect objects", Tag = "pane" };
+                list.Columns.Add("Object", 95);
+                list.Columns.Add("Generation", 105);
+                list.Columns.Add("Cross-reference location", 280);
+                var summary = new Label { Dock = DockStyle.Top, Height = 28, TextAlign = ContentAlignment.MiddleLeft,
+                    AccessibleName = "Object page summary" };
+                var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 44, Padding = new Padding(6) };
+                var previous = new Button { Text = "&Previous", AutoSize = true };
+                var next = new Button { Text = "&Next", AutoSize = true };
+                var inspect = new Button { Text = "&Inspect", AutoSize = true };
+                var close = new Button { Text = "&Close", AutoSize = true, DialogResult = DialogResult.Cancel };
+                footer.Controls.AddRange(new Control[] { previous, next, inspect, close });
+                dialog.Controls.Add(list);
+                dialog.Controls.Add(summary);
+                dialog.Controls.Add(footer);
+                dialog.CancelButton = close;
+                dialog.AcceptButton = inspect;
+                ColorControl(dialog);
+                StyleDialog(dialog);
+
+                Action display = () =>
+                {
+                    list.BeginUpdate();
+                    try
+                    {
+                        list.Items.Clear();
+                        foreach (var row in index.Objects)
+                        {
+                            var item = new ListViewItem(row.Number.ToString()) { Tag = row };
+                            item.SubItems.Add(row.Generation.ToString());
+                            item.SubItems.Add(row.ByteOffset.HasValue ? "Byte " + row.ByteOffset :
+                                "Object stream " + row.ObjectStream + ", index " + row.StreamIndex);
+                            list.Items.Add(item);
+                        }
+                        if (list.Items.Count > 0) list.Items[0].Selected = true;
+                    }
+                    finally { list.EndUpdate(); }
+                    summary.Text = "Index page " + index.Page + " of " +
+                        ((index.Total + ObjectIndexPage.PageSize - 1) / ObjectIndexPage.PageSize) +
+                        "   •   " + index.Total + " active objects";
+                };
+                Action refresh = () =>
+                {
+                    previous.Enabled = index.Page > 1;
+                    next.Enabled = index.Page * ObjectIndexPage.PageSize < index.Total;
+                    inspect.Enabled = list.Enabled && list.SelectedItems.Count == 1;
+                };
+                Func<int, Task> load = async page =>
+                {
+                    list.Enabled = previous.Enabled = next.Enabled = inspect.Enabled = false;
+                    summary.Text = "Reading object index…";
+                    try
+                    {
+                        var loaded = await document.BrowseObjects(page, lifetime.Token);
+                        if (dialog.IsDisposed || lifetime.IsCancellationRequested) return;
+                        index = loaded;
+                        display();
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception error)
+                    {
+                        if (!dialog.IsDisposed && !lifetime.IsCancellationRequested) summary.Text = error.Message;
+                    }
+                    finally
+                    {
+                        if (!dialog.IsDisposed && !lifetime.IsCancellationRequested) { list.Enabled = true; refresh(); }
+                    }
+                };
+                Action choose = () =>
+                {
+                    if (!inspect.Enabled || list.SelectedItems.Count != 1) return;
+                    selected = (ObjectIndexRow)list.SelectedItems[0].Tag;
+                    dialog.DialogResult = DialogResult.OK;
+                };
+                previous.Click += async delegate { await load(index.Page - 2); };
+                next.Click += async delegate { await load(index.Page); };
+                inspect.Click += delegate { choose(); };
+                list.DoubleClick += delegate { choose(); };
+                list.SelectedIndexChanged += delegate { inspect.Enabled = list.Enabled && list.SelectedItems.Count == 1; };
+                dialog.FormClosed += delegate { lifetime.Cancel(); };
+                display();
+                refresh();
+                dialog.Shown += delegate { list.Focus(); };
+                dialog.ShowDialog(this);
+                lifetime.Cancel();
+            }
+            if (selected == null) return;
+            query.Text = selected.Number + " " + selected.Generation;
+            await InspectObject();
+        }
+
         private Task ShowFindings()
         {
             if (!CanInspect) return Task.FromResult(0);
             return Perform("Checking basic accessibility properties…", async delegate
             {
-                SetDetails("Accessibility findings", await document.Text("findings", Token));
+                var report = await document.Report(Token);
+                SetDetails("Accessibility findings", report.Findings.Length == 0 ? "No findings in the current check scope." : Reports.Scope);
+                findingsList.Items.AddRange(report.Findings);
+                findingsPanel.Visible = true;
+                if (report.Findings.Length > 0) findingsList.SelectedIndex = 0;
                 status.Text = "Local accessibility checks complete.";
+            });
+        }
+
+        private async Task NavigateFinding()
+        {
+            var finding = findingsList.SelectedItem as Finding;
+            if (!CanInspect || busy || !findingsPanel.Visible || !findingTarget.Enabled || finding == null) return;
+            var activeDocument = document;
+            if (finding.Page.HasValue)
+            {
+                int target = finding.Page.Value - 1;
+                if (target != page) await Navigate(target, zoom);
+                if (document != activeDocument || page != target) return;
+            }
+            if (finding.Object == null) return;
+            query.Text = finding.Object.Substring(0, finding.Object.Length - 2);
+            await InspectObject();
+        }
+
+        private async Task PickFindingsBaseline()
+        {
+            if (!CanInspect || busy) return;
+            using (var dialog = new OpenFileDialog { Title = "Choose a baseline PDF",
+                Filter = "PDF documents (*.pdf)|*.pdf", CheckFileExists = true })
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                    await CompareFindings(dialog.FileName);
+        }
+
+        private Task CompareFindings(string baselinePath)
+        {
+            return Perform("Comparing accessibility findings…", async delegate
+            {
+                var baseline = await Task.Run(() => ClassicPdf.ReadFile(baselinePath), Token);
+                var delta = await document.CompareFindings(baseline, Token);
+                string summary = delta.Introduced.Length + " introduced · " + delta.Resolved.Length +
+                    " resolved · " + delta.UnchangedCount + " unchanged";
+                string introduced = delta.Introduced.Length == 0 ? "None" :
+                    string.Join(Environment.NewLine + Environment.NewLine, delta.Introduced.Select(DocumentAnalysis.RenderFinding));
+                string resolved = delta.Resolved.Length == 0 ? "None" :
+                    string.Join(Environment.NewLine + Environment.NewLine, delta.Resolved.Select(DocumentAnalysis.RenderFinding));
+                SetDetails("Accessibility findings comparison",
+                    "Baseline: " + Path.GetFileName(baselinePath) + Environment.NewLine + summary + Environment.NewLine +
+                    Environment.NewLine + "Introduced" + Environment.NewLine + introduced + Environment.NewLine +
+                    Environment.NewLine + "Resolved" + Environment.NewLine + resolved + Environment.NewLine +
+                    Environment.NewLine + delta.Scope);
+                status.Text = summary;
+            });
+        }
+
+        private async Task PickReviewProfile()
+        {
+            if (busy || !CanInspect) return;
+            using (var dialog = new OpenFileDialog { Title = "Choose a local accessibility review profile",
+                Filter = "Review profiles (*.json)|*.json", CheckFileExists = true })
+                if (dialog.ShowDialog(this) == DialogResult.OK) await RunReviewProfile(dialog.FileName);
+        }
+
+        private Task RunReviewProfile(string path)
+        {
+            return Perform("Running local accessibility review profile…", async delegate
+            {
+                var profile = await Task.Run(() => ReviewProfile.ReadFile(path), Token);
+                var report = await document.ValidateProfile(profile, Token);
+                string summary = report.Errors + " error(s) · " + report.Findings.Length + " active · " + report.Excluded.Length + " excluded";
+                string findings = string.Join(Environment.NewLine + Environment.NewLine, report.Findings.Select(item =>
+                    item.Severity.ToUpperInvariant() + Environment.NewLine + DocumentAnalysis.RenderFinding(item.Finding)));
+                string excluded = string.Join(Environment.NewLine + Environment.NewLine, report.Excluded.Select(item =>
+                    item.ExclusionReason + Environment.NewLine + DocumentAnalysis.RenderFinding(item.Finding)));
+                string profileName = report.ProfileName + (report.ProfileVersion == null ? "" : " · " + report.ProfileVersion);
+                SetDetails("Accessibility review profile", profileName + Environment.NewLine + summary + Environment.NewLine +
+                    "Rule set " + report.RuleSetVersion + " · Validator " + report.ValidatorVersion + Environment.NewLine +
+                    "Profile SHA-256 " + report.ProfileSha256 + Environment.NewLine + Environment.NewLine +
+                    findings + Environment.NewLine + Environment.NewLine + "Excluded findings" + Environment.NewLine +
+                    excluded + Environment.NewLine + Environment.NewLine + report.Scope);
+                status.Text = summary;
             });
         }
 
@@ -1304,6 +1710,37 @@ namespace Pagivault.Windows
                     var report = await document.Report(Token);
                     Reports.Write(dialog.FileName, Reports.Build(report, Path.GetExtension(dialog.FileName)));
                     status.Text = "Saved validation report.";
+                });
+            }
+        }
+
+        private Task PreviewSemanticReadingOrder()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            return Perform("Reading the logical structure…", async delegate
+            {
+                var preview = await document.ReadSemantics(Token);
+                SetDetails("Tagged reading order", SemanticPreview.Notice + Environment.NewLine +
+                    string.Join(Environment.NewLine, preview.Notes) + Environment.NewLine + Environment.NewLine +
+                    preview.ReadingOrder);
+                details.Select(0, 0);
+                details.Focus();
+                status.Text = "Reading-order preview ready.";
+            });
+        }
+
+        private async Task ExportSemanticHtml()
+        {
+            if (busy || !CanInspect) return;
+            using (var destination = new SaveFileDialog { Filter = "HTML (*.html)|*.html", DefaultExt = "html",
+                FileName = Path.GetFileNameWithoutExtension(sourcePath) + "-semantics.html" })
+            {
+                if (destination.ShowDialog(this) != DialogResult.OK) return;
+                await Perform("Exporting tagged semantic HTML…", async delegate
+                {
+                    var preview = await document.ReadSemantics(Token);
+                    await SemanticPreview.Save(destination.FileName, preview, Token);
+                    status.Text = "Semantic HTML exported.";
                 });
             }
         }
@@ -1408,6 +1845,262 @@ namespace Pagivault.Windows
             var tag = selected;
             return EnterEdit("Figure alternate description", tag.Alt,
                 text => new WorkerEdit { Kind = "alt", Number = tag.Number, Generation = tag.Generation, Value = text });
+        }
+
+        private async Task EditHeadingLevel()
+        {
+            if (busy || !CanInspect) return;
+            var tag = selected;
+            if (tag == null || !PdfEdits.IsHeading(tag.Type) || tag.Role != tag.Type)
+            {
+                status.Text = "Select an existing standard H1–H6 structure tag.";
+                return;
+            }
+            string answer = Prompt("Heading level (1–6)", tag.Type.Substring(1), 1);
+            if (answer == null || answer == tag.Type.Substring(1)) return;
+            int level;
+            if (!int.TryParse(answer, out level) || level < 1 || level > 6)
+            {
+                status.Text = "Choose a heading level from 1 to 6.";
+                return;
+            }
+            await ApplyEdit(new WorkerEdit { Kind = "heading-level", Number = tag.Number, Generation = tag.Generation, Step = level });
+        }
+
+        private async Task EditHeadingLevels()
+        {
+            if (busy || !CanInspect) return;
+            var headings = Nodes(tree.Nodes).Select(node => (TagSnapshot)node.Tag)
+                .Where(tag => PdfEdits.IsHeading(tag.Type) && tag.Type == tag.Role).ToArray();
+            if (headings.Length == 0)
+            {
+                status.Text = "No standard numbered headings were resolved.";
+                return;
+            }
+            using (var dialog = new Form { Text = "Change multiple heading levels", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(495, 350), MinimumSize = new Size(410, 250), Font = Font, ShowInTaskbar = false })
+            {
+                var list = new ListBox { Dock = DockStyle.Fill, SelectionMode = SelectionMode.MultiExtended,
+                    IntegralHeight = false, FormattingEnabled = true, AccessibleName = "Select up to 100 headings" };
+                list.Format += (sender, args) =>
+                {
+                    var tag = (TagSnapshot)args.ListItem;
+                    args.Value = tag.Role + "  ·  " + tag.Number + " " + tag.Generation + " R" +
+                        (tag.Page >= 0 ? "  ·  Page " + (tag.Page + 1) : "");
+                };
+                list.Items.AddRange(headings);
+                var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 48, Padding = new Padding(7) };
+                var level = new NumericUpDown { Minimum = 1, Maximum = 6, Value = 1, Width = 57,
+                    AccessibleName = "New heading level" };
+                var apply = new Button { Text = "Apply to selected", AutoSize = true, Enabled = false, DialogResult = DialogResult.OK };
+                var close = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+                footer.Controls.AddRange(new Control[] { new Label { Text = "Heading level", AutoSize = true, Margin = new Padding(3, 6, 3, 3) },
+                    level, apply, close });
+                list.SelectedIndexChanged += delegate
+                {
+                    int count = list.SelectedItems.Count;
+                    apply.Enabled = count > 0 && count <= 100;
+                    apply.Text = count > 100 ? "Select at most 100" : "Apply to selected";
+                };
+                if (selected != null)
+                    list.SelectedItem = headings.FirstOrDefault(tag => Same(tag, selected.Number, selected.Generation));
+                dialog.Controls.Add(list);
+                dialog.Controls.Add(footer);
+                dialog.AcceptButton = apply;
+                dialog.CancelButton = close;
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                var references = list.SelectedItems.Cast<TagSnapshot>().Select(tag => tag.Number + ":" + tag.Generation);
+                await ApplyEdit(new WorkerEdit { Kind = "heading-batch", Step = (int)level.Value, Value = string.Join(",", references) });
+            }
+        }
+
+        private Task EditHeaderScope()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null || tag.Type != "TH" || tag.Role != "TH")
+            {
+                status.Text = "Select a standard TH tag in a table row.";
+                return Task.FromResult(0);
+            }
+            return EnterEdit("Header scope (Row, Column or Both)", tag.HeaderScope,
+                value => new WorkerEdit { Kind = "header-scope", Number = tag.Number, Generation = tag.Generation, Value = value });
+        }
+
+        private async Task EditCellSpan()
+        {
+            if (busy || !CanInspect) return;
+            var tag = selected;
+            if (tag == null || (tag.Type != "TH" && tag.Type != "TD") || tag.Role != tag.Type)
+            {
+                status.Text = "Select a standard TH or TD structure tag.";
+                return;
+            }
+            string input = Prompt("Cell span (rows, columns)", (tag.RowSpan ?? 1) + ", " + (tag.ColSpan ?? 1), 12);
+            if (input == null) return;
+            var pieces = input.Split(',');
+            int rows, columns;
+            if (pieces.Length != 2 || !int.TryParse(pieces[0], out rows) || !int.TryParse(pieces[1], out columns) ||
+                rows < 1 || rows > TableGrid.Limit || columns < 1 || columns > TableGrid.Limit)
+            {
+                status.Text = "Enter two spans from 1 to 256, separated by a comma.";
+                return;
+            }
+            await ApplyEdit(new WorkerEdit { Kind = "cell-span", Number = tag.Number, Generation = tag.Generation,
+                RowSpan = rows, ColSpan = columns });
+        }
+
+        private Task EditCellHeaders()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null || (tag.Type != "TH" && tag.Type != "TD") || tag.Role != tag.Type)
+            {
+                status.Text = "Select a standard TH or TD structure tag.";
+                return Task.FromResult(0);
+            }
+            return EnterEdit("Header objects (comma-separated numbers or number:generation)", null,
+                value => new WorkerEdit { Kind = "cell-headers", Number = tag.Number, Generation = tag.Generation, Value = value });
+        }
+
+        private Task InspectTableGrid()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null || tag.Type != "Table")
+            {
+                status.Text = "Select a standard Table tag to inspect its grid.";
+                return Task.FromResult(0);
+            }
+            return Perform("Reading the tagged table grid…", async delegate
+            {
+                var grid = await document.ReadTableGrid(tag.Number, tag.Generation, Token);
+                string dimensions = grid.Rows + " rows × " + grid.Columns + " columns";
+                string cells = string.Join(Environment.NewLine, grid.Cells.Select(cell =>
+                    string.Format("R{0} C{1}  {2}  {3} {4} R  span {5} × {6}", cell.Row, cell.Column,
+                        cell.Role, cell.Number, cell.Generation, cell.RowSpan, cell.ColSpan)));
+                SetDetails("Tagged table grid", dimensions + Environment.NewLine + Environment.NewLine + cells);
+                status.Text = dimensions;
+            });
+        }
+
+        private async Task ExportTaggedTable()
+        {
+            if (busy || !CanInspect) return;
+            var tag = selected;
+            if (tag == null || tag.Role != "Table")
+            {
+                status.Text = "Select a tagged table before exporting.";
+                return;
+            }
+            using (var destination = new SaveFileDialog { Filter = "Excel workbook (*.xlsx)|*.xlsx|CSV (*.csv)|*.csv",
+                DefaultExt = "xlsx", FileName = Path.GetFileNameWithoutExtension(sourcePath) + "-table-" + tag.Number })
+            {
+                if (destination.ShowDialog(this) != DialogResult.OK) return;
+                await Perform("Exporting tagged table cells…", async delegate
+                {
+                    var table = await document.ExportTable(tag.Number, tag.Generation, Token);
+                    await TableExport.Save(destination.FileName, table, Token);
+                    status.Text = table.Rows + " × " + table.Columns + " table exported." +
+                        (table.NestedTablesOmitted ? " Export nested tables separately." : "");
+                });
+            }
+        }
+
+        private Task InspectPageParentTree()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            return Perform("Reading page ParentTree associations…", async delegate
+            {
+                var report = await document.ReadParentTree(page, Token);
+                string key = report.ParentKey.HasValue ? report.ParentKey.Value.ToString() : "Unavailable";
+                string associations = string.Join(Environment.NewLine, report.Associations.Select(item =>
+                    string.Format("MCID {0}: {1}\r\n  Tag claims: {2}  ParentTree: {3}", item.Mcid,
+                        item.Status.Replace('-', ' '), item.ClaimedOwners.Length == 0 ? "None" : string.Join(", ", item.ClaimedOwners),
+                        item.MappedOwner ?? "None")));
+                SetDetails("Page ParentTree", "Page " + report.Page + "  " + report.PageObject +
+                    Environment.NewLine + "StructParents " + key + "  ·  " + report.KeyStatus.Replace('-', ' ') +
+                    Environment.NewLine + Environment.NewLine + associations);
+                status.Text = "Page ParentTree associations inspected.";
+            });
+        }
+
+        private Task InspectOrphanTags()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            return Perform("Inspecting active objects for orphaned tags…", async delegate
+            {
+                var report = await document.ReadOrphanTags(Token);
+                string summary = report.Tags.Length + " possible orphaned tags · " +
+                    report.UnreadableObjects + " unreadable objects";
+                var rows = report.Tags.Select(tag => tag.Object + "  " + (tag.Role == null ? "" : "/" + tag.Role + "  ") +
+                    tag.Evidence + (tag.Parent == null ? "" : Environment.NewLine + "Parent " + tag.Parent));
+                SetDetails("Orphaned structure tags", summary + Environment.NewLine + Environment.NewLine +
+                    string.Join(Environment.NewLine + Environment.NewLine, rows));
+                status.Text = summary;
+            });
+        }
+
+        private Task RepairParentOwner()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null || tag.Page < 0 || tag.Mcid >= 0)
+            {
+                status.Text = "Select a page-associated tag with an unresolved MCID.";
+                return Task.FromResult(0);
+            }
+            return ApplyEdit(new WorkerEdit { Kind = "repair-parent-owner", Number = tag.Number, Generation = tag.Generation });
+        }
+
+        private async Task ReparentStructureLeaf()
+        {
+            if (busy || !CanInspect) return;
+            var tag = selected;
+            if (tag == null || tag.Page < 0 || tag.Mcid < 0 || tag.Children.Length != 0)
+            {
+                status.Text = "Select a leaf tag with a resolved page MCID.";
+                return;
+            }
+            string input = Prompt("Destination Sect or Div (object and optional generation)", null, 18);
+            if (input == null) return;
+            var pieces = input.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            int number, generation = 0;
+            if (pieces.Length < 1 || pieces.Length > 2 || !int.TryParse(pieces[0], out number) || number < 1 ||
+                (pieces.Length == 2 && (!int.TryParse(pieces[1], out generation) || generation < 0 || generation > 65535)))
+            {
+                status.Text = "Enter an object number and an optional generation.";
+                return;
+            }
+            await ApplyEdit(new WorkerEdit { Kind = "reparent-leaf", Number = tag.Number, Generation = tag.Generation,
+                TargetNumber = number, TargetGeneration = generation });
+        }
+
+        private Task WrapStructureLeaf()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null || tag.Page < 0 || tag.Mcid < 0 || tag.Children.Length != 0)
+            {
+                status.Text = "Select a leaf tag with a resolved page MCID.";
+                return Task.FromResult(0);
+            }
+            return EnterEdit("New container role (Sect or Div)", "Sect",
+                role => new WorkerEdit { Kind = "wrap-leaf", Number = tag.Number, Generation = tag.Generation, Value = role });
+        }
+
+        private Task UnwrapStructureContainer()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null || (tag.Type != "Sect" && tag.Type != "Div") || tag.Role != tag.Type || tag.Children.Length != 1)
+            {
+                status.Text = "Select a standard Sect or Div containing one leaf.";
+                return Task.FromResult(0);
+            }
+            return ApplyEdit(new WorkerEdit { Kind = "unwrap-container", Number = tag.Number, Generation = tag.Generation });
         }
 
         private Task EditActualText()
@@ -1594,6 +2287,34 @@ namespace Pagivault.Windows
             await LoadDocument(input);
             if (tree.Nodes.Count != 1 || document.Snapshot.PageCount != 1 || !details.Text.Contains("Engineering fixture"))
                 throw new InvalidDataException("Desktop did not load the expected fixture.");
+            await PreviewSemanticReadingOrder();
+            if (!details.Text.Contains("Tagged reading-order preview") || !details.Text.Contains("Pagivault fixture"))
+                throw new InvalidDataException("The reading-order Inspector did not show supported tagged text.");
+            var semanticFixture = Path.Combine(folder, "semantic-preview.pdf");
+            if (File.Exists(semanticFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(semanticFixture);
+                string[] categories = { "Headings", "Links", "Tables", "Form fields" };
+                int[] referenceNumbers = { 12, 38, 13, 39 };
+                for (int i = 0; i < categories.Length; i++)
+                {
+                    string category = categories[i];
+                    await UseSmokeDialog("Tagged " + category.ToLowerInvariant(), dialog =>
+                        ((Button)dialog.AcceptButton).PerformClick(), () => ChooseStructureTag(category));
+                    if (selected == null || selected.Number != referenceNumbers[i] || page != 0)
+                        throw new InvalidDataException("Tagged element navigation selected the wrong object or page.");
+                }
+                var taggedTable = await document.ExportTable(13, 0, CancellationToken.None);
+                if (taggedTable.Rows != 2 || taggedTable.Columns != 2 || taggedTable.Cells[0].Text != "Group")
+                    throw new InvalidDataException("The desktop table command did not recover the selected tag grid.");
+                await PreviewSemanticReadingOrder();
+                if (!details.ReadOnly || string.IsNullOrWhiteSpace(details.AccessibilityObject.Name) ||
+                    !details.Text.Contains("Sample display label") || details.Text.Contains("PRIVATE FIELD VALUE"))
+                    throw new InvalidDataException("The desktop reading-order preview did not expose only the form label.");
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+            }
             tree.SelectedNode = tree.Nodes[0].Nodes[0];
             await UpdateSelection();
             if (!pageView.Highlight.HasValue || !details.Text.Contains("Mapped role  /Figure"))
@@ -1607,10 +2328,71 @@ namespace Pagivault.Windows
             query.Text = "8 0";
             await InspectObject();
             if (!details.Text.Contains("/Diagram")) throw new InvalidDataException("Desktop object inspector failed.");
+            SetDetails("Object browser test", "");
+            using (var selectObject = new System.Windows.Forms.Timer { Interval = 50 })
+            {
+                selectObject.Tick += delegate
+                {
+                    var browser = Application.OpenForms.Cast<Form>().FirstOrDefault(form => form.Text == "PDF object browser");
+                    if (browser == null) return;
+                    selectObject.Stop();
+                    var rows = browser.Controls.OfType<ListView>().Single();
+                    var figure = rows.Items.Cast<ListViewItem>().SingleOrDefault(row => row.Text == "8");
+                    if (figure == null) { browser.Close(); return; }
+                    rows.SelectedItems.Clear();
+                    figure.Selected = true;
+                    var inspect = (Button)browser.AcceptButton;
+                    if (inspect.Enabled) inspect.PerformClick();
+                    if (browser.DialogResult != DialogResult.OK) browser.Close();
+                };
+                selectObject.Start();
+                await BrowsePdfObjects();
+            }
+            if (!details.Text.Contains("/Diagram")) throw new InvalidDataException("Object browser did not open an object in the Inspector.");
+            await UseSmokeDialog("Matching structure tags", dialog => ((Button)dialog.AcceptButton).PerformClick(),
+                () => AnswerSmokePrompt("Find tag type or mapped role", "/P", FindStructureTagType));
+            if (selected == null || selected.Number != 9 || !details.Text.Contains("Mapped role  /P"))
+                throw new InvalidDataException("Tag type search did not navigate to the matching paragraph.");
+            tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 8);
+            await UpdateSelection();
             await ShowFindings();
+            var reportBefore = await document.Report(CancellationToken.None);
+            if (!ReferenceEquals(reportBefore, await document.Report(CancellationToken.None)))
+                throw new InvalidDataException("The current revision did not reuse its validated report.");
+            findingsList.SelectedItem = findingsList.Items.Cast<Finding>().Single(row => row.Rule == "PV-FIGURE");
             if (!details.Text.Contains("PV-FIGURE") || !details.Text.Contains("8 0 R") || viewport.Width < 480 || details.Width < 180)
                 throw new InvalidDataException("Findings or desktop pane sizing failed.");
+            await NavigateFinding();
+            if (findingsPanel.Visible || query.Text != "8 0" || !details.Text.Contains("/Diagram"))
+                throw new InvalidDataException("The finding did not open its evidence object.");
+            var policy = Path.Combine(folder, "review-policy.json");
+            string testedProfile = null;
+            ProfileReview profileBefore = null;
+            if (File.Exists(policy))
+            {
+                testedProfile = ReviewProfile.ReadFile(policy);
+                await RunReviewProfile(policy);
+                profileBefore = await document.ValidateProfile(testedProfile, CancellationToken.None);
+                if (!ReferenceEquals(profileBefore, await document.ValidateProfile(testedProfile, CancellationToken.None)) ||
+                    ReferenceEquals(profileBefore, await document.ValidateProfile(testedProfile + " ", CancellationToken.None)))
+                    throw new InvalidDataException("The profile cache did not distinguish identical and changed profile bytes.");
+                if (!details.Text.Contains("Local review") || !details.Text.Contains("Profile SHA-256") ||
+                    !details.Text.Contains("Figures go through a separate visual review.") || !details.Text.Contains("PV-FIGURE"))
+                    throw new InvalidDataException("The desktop review profile omitted its excluded evidence or provenance.");
+            }
             await ApplyEdit(new WorkerEdit { Kind = "alt", Number = selected.Number, Generation = selected.Generation, Value = "Teal figure" });
+            if (ReferenceEquals(reportBefore, await document.Report(CancellationToken.None)))
+                throw new InvalidDataException("The draft reused a stale validation report.");
+            if (profileBefore != null)
+            {
+                var updatedProfile = await document.ValidateProfile(testedProfile, CancellationToken.None);
+                if (ReferenceEquals(profileBefore, updatedProfile) || !updatedProfile.Excluded.Any(item =>
+                    item.Finding.Rule == "PV-FIGURE" && item.Finding.Level == "Manual"))
+                    throw new InvalidDataException("The edited draft used stale profile evidence.");
+            }
+            await CompareFindings(input);
+            if (!details.Text.Contains("1 introduced · 1 resolved") || !details.Text.Contains("8 0 R"))
+                throw new InvalidDataException("The findings comparison did not compare the current draft to its baseline.");
             await MoveSelection(1);
             if (tree.Nodes[0].Nodes[1].Tag != selected || !details.Text.Contains("FEFF"))
                 throw new InvalidDataException("Desktop editing preview failed.");
@@ -1653,6 +2435,50 @@ namespace Pagivault.Windows
             var reopened = await SandboxDocument.Open(ClassicPdf.ReadFile(destination), CancellationToken.None);
             if (reopened.Snapshot.Tags[0].Children[1].Alt != "Teal figure")
                 throw new InvalidDataException("The desktop edit session did not survive isolated export.");
+            var wrapped = Path.Combine(folder, "tag-wrapped.pdf");
+            if (File.Exists(wrapped))
+            {
+                await LoadDocument(wrapped);
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Role == "Div");
+                await UpdateSelection();
+                await UnwrapStructureContainer();
+                if (Nodes(tree.Nodes).Any(node => ((TagSnapshot)node.Tag).Role == "Div"))
+                    throw new InvalidDataException("Desktop unwrapping retained the removed container.");
+                await InspectOrphanTags();
+                if (!details.Text.Contains("1 possible orphaned tags") || !details.Text.Contains("StructElem dictionary outside"))
+                    throw new InvalidDataException("The desktop orphan report missed the retained container object.");
+                await ChangeHistory(false);
+                if (!Nodes(tree.Nodes).Any(node => ((TagSnapshot)node.Tag).Role == "Div"))
+                    throw new InvalidDataException("Undo did not restore the unwrapped container.");
+                await CloseTab();
+                if (activeTab != first) await ActivateTab(first);
+            }
+            var bulkHeadings = Path.Combine(folder, "headings-batch.pdf");
+            if (File.Exists(bulkHeadings))
+            {
+                await LoadDocument(bulkHeadings);
+                await UseSmokeDialog("Change multiple heading levels", dialog =>
+                {
+                    var choices = dialog.Controls.OfType<ListBox>().Single();
+                    choices.SetSelected(0, true);
+                    choices.SetSelected(1, true);
+                    dialog.Controls.OfType<FlowLayoutPanel>().Single().Controls.OfType<NumericUpDown>().Single().Value = 2;
+                    ((Button)dialog.AcceptButton).PerformClick();
+                }, EditHeadingLevels);
+                var updatedHeadings = Nodes(tree.Nodes).Select(node => (TagSnapshot)node.Tag)
+                    .Where(tag => tag.Number == 12 || tag.Number == 27).ToArray();
+                if (document.Count != 1 || updatedHeadings.Length != 2 || updatedHeadings.Any(tag => tag.Role != "H2"))
+                    throw new InvalidDataException("Bulk heading edits did not land as one reversible change.");
+                await ChangeHistory(false);
+                if (document.Count != 0 || !Nodes(tree.Nodes).Any(node => ((TagSnapshot)node.Tag).Role == "H4"))
+                    throw new InvalidDataException("Undo did not restore the whole heading batch.");
+                await ChangeHistory(true);
+                if (document.Count != 1 || Nodes(tree.Nodes).Any(node => ((TagSnapshot)node.Tag).Role == "H4"))
+                    throw new InvalidDataException("Redo did not restore the whole heading batch.");
+                await ChangeHistory(false);
+                await CloseTab();
+                if (activeTab != first) await ActivateTab(first);
+            }
             await UpdateSelection();
             await Navigate(0, 1);
             await Task.Delay(180);
@@ -1765,7 +2591,125 @@ namespace Pagivault.Windows
                 await Task.Delay(180);
                 CaptureWindow(Path.Combine(folder, "workbench-mixed-text.png"));
             }
-            Console.WriteLine("Desktop smoke passed: welcome, dark/light styling, document tabs, visible markup and undo, isolated rendering, overlays, zoom/rotation, thumbnails, search, validation and verified Save As.");
+            var tagged = Path.Combine(folder, "column-span-repair.pdf");
+            if (File.Exists(tagged))
+            {
+                if (tabs.TabCount == 6)
+                {
+                    await ActivateTab(tabs.TabPages.Single(tab => ((TabState)tab.Tag).File == second));
+                    await CloseTab();
+                }
+                await LoadDocument(tagged);
+                var tableNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 13);
+                await UseSmokeDialog("Structure category", dialog =>
+                {
+                    dialog.Controls.OfType<ComboBox>().Single().SelectedItem = "Tables";
+                    ((Button)dialog.AcceptButton).PerformClick();
+                }, ChooseStructureCategory);
+                if (!tableNode.IsExpanded || !tableNode.Nodes[0].IsExpanded)
+                    throw new InvalidDataException("Category expansion did not open the table and its row.");
+                await UseSmokeDialog("Structure category", dialog =>
+                {
+                    dialog.Controls.OfType<ComboBox>().Single().SelectedItem = "Tables";
+                    dialog.Controls.OfType<Button>().Single(button => button.DialogResult == DialogResult.No).PerformClick();
+                }, ChooseStructureCategory);
+                if (tableNode.IsExpanded || !tableNode.Parent.IsExpanded)
+                    throw new InvalidDataException("Category collapse changed the unrelated parent branch.");
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 12);
+                await UpdateSelection();
+                await AnswerSmokePrompt("Heading level (1–6)", "1", EditHeadingLevel);
+                if (selected == null || selected.Role != "H1") throw new InvalidDataException("Heading edit did not update the structure tree.");
+                await ChangeHistory(false);
+                if (selected == null || selected.Role != "H3") throw new InvalidDataException("Heading undo did not restore the original role.");
+                await ChangeHistory(true);
+                if (selected == null || selected.Role != "H1") throw new InvalidDataException("Heading redo did not restore the edited role.");
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 15);
+                await UpdateSelection();
+                await AnswerSmokePrompt("Header scope (Row, Column or Both)", "Both", EditHeaderScope);
+                if (selected == null || selected.HeaderScope != "Both") throw new InvalidDataException("Header scope edit did not update the Inspector.");
+                await ChangeHistory(false);
+                if (selected == null || selected.HeaderScope != "Column") throw new InvalidDataException("Header undo did not restore Column scope.");
+                await ChangeHistory(true);
+                if (selected == null || selected.HeaderScope != "Both") throw new InvalidDataException("Header redo did not restore Both scope.");
+                await AnswerSmokePrompt("Cell span (rows, columns)", "1, 2", EditCellSpan);
+                if (selected == null || selected.ColSpan != 2 || selected.HeaderScope != "Both")
+                    throw new InvalidDataException("Span editing did not preserve the pending header scope.");
+                await ChangeHistory(false);
+                if (selected == null || selected.ColSpan != 1 || selected.HeaderScope != "Both")
+                    throw new InvalidDataException("Span undo did not preserve the preceding table edit.");
+                await ChangeHistory(true);
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 22);
+                await UpdateSelection();
+                await AnswerSmokePrompt("Header objects (comma-separated numbers or number:generation)", "15", EditCellHeaders);
+                if (!selected.TableDetails.Contains("Headers  [<506167697661756C742E31352E30>]"))
+                    throw new InvalidDataException("The Inspector did not show the header identifier assigned to the data cell.");
+                await ChangeHistory(false);
+                if (!selected.TableDetails.Contains("Headers  Unspecified"))
+                    throw new InvalidDataException("Undo did not remove the header association.");
+                await ChangeHistory(true);
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 13);
+                await InspectTableGrid();
+                if (!details.Text.Contains("2 rows × 2 columns") || !details.Text.Contains("R2 C2"))
+                    throw new InvalidDataException("The desktop table grid did not display the repaired layout.");
+                await InspectPageParentTree();
+                if (!details.Text.Contains("MCID 2: matched") || !details.Text.Contains("ParentTree: 12 0 R"))
+                    throw new InvalidDataException("The desktop ParentTree inspection did not show the original heading association.");
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 9);
+                await UpdateSelection();
+                if (selected.Mcid >= 0) throw new InvalidDataException("Expected an unresolved caption owner.");
+                await RepairParentOwner();
+                if (selected.Mcid != 1) throw new InvalidDataException("Desktop repair did not restore the caption owner.");
+                await ChangeHistory(false);
+                if (selected.Mcid >= 0) throw new InvalidDataException("Undo did not restore the missing ParentTree owner.");
+                await ChangeHistory(true);
+                if (selected.Mcid != 1) throw new InvalidDataException("Redo did not restore the caption owner.");
+                await AnswerSmokePrompt("Destination Sect or Div (object and optional generation)", "24", ReparentStructureLeaf);
+                if (((TagSnapshot)tree.SelectedNode.Parent.Tag).Number != 24 || selected.Mcid != 1)
+                    throw new InvalidDataException("Desktop reparenting did not preserve the caption association.");
+                await ChangeHistory(false);
+                if (((TagSnapshot)tree.SelectedNode.Parent.Tag).Number != 7)
+                    throw new InvalidDataException("Undo did not restore the original parent.");
+                await ChangeHistory(true);
+                if (((TagSnapshot)tree.SelectedNode.Parent.Tag).Number != 24)
+                    throw new InvalidDataException("Redo did not restore the destination parent.");
+                await AnswerSmokePrompt("New container role (Sect or Div)", "Div", WrapStructureLeaf);
+                if (((TagSnapshot)tree.SelectedNode.Parent.Tag).Role != "Div" || selected.Mcid != 1)
+                    throw new InvalidDataException("The new Div did not contain the caption with its original MCID.");
+                await ChangeHistory(false);
+                if (((TagSnapshot)tree.SelectedNode.Parent.Tag).Number != 24)
+                    throw new InvalidDataException("Undo did not remove the new Div while preserving the destination.");
+                await ChangeHistory(true);
+                await ApplyEdit(new WorkerEdit { Kind = "note", Page = 0, X = 0.10, Y = 0.80, Value = "Grouping test" });
+                if (((TagSnapshot)tree.SelectedNode.Parent.Tag).Role != "Div")
+                    throw new InvalidDataException("A visual draft edit did not preserve the newly allocated tag.");
+                await document.Save(Path.Combine(folder, "workspace-table-edited.pdf"), CancellationToken.None);
+            }
+            Console.WriteLine("Desktop smoke passed: welcome, theming, tabs, markup, isolated rendering, overlays, zoom/rotation, thumbnails, search, findings navigation, comparison, heading and table edits, and verified Save As.");
+        }
+
+        private static Task AnswerSmokePrompt(string title, string value, Func<Task> action)
+        {
+            return UseSmokeDialog(title, dialog =>
+            {
+                dialog.Controls.OfType<TextBox>().Single().Text = value;
+                ((Button)dialog.AcceptButton).PerformClick();
+            }, action);
+        }
+
+        private static async Task UseSmokeDialog(string title, Action<Form> interact, Func<Task> action)
+        {
+            using (var answer = new System.Windows.Forms.Timer { Interval = 50 })
+            {
+                answer.Tick += delegate
+                {
+                    var editor = Application.OpenForms.Cast<Form>().FirstOrDefault(form => form.Text == title);
+                    if (editor == null) return;
+                    answer.Stop();
+                    interact(editor);
+                };
+                answer.Start();
+                await action();
+            }
         }
 
         private void CaptureWindow(string screenshot)

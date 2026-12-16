@@ -15,9 +15,70 @@ Use x64 packages on 64-bit Windows 11. The x86 formats target 32-bit Windows 10 
 1. Open or drop a PDF, then select a tag in the structure tree or click a supported marked rectangle on the page. The inspector shows the PDF object, mapped role, page association and supported marked content. For a table it lists rows, headers and data cells, and shows resolved cell attributes such as Scope and ColSpan.
 2. Use **Figure /Alt**, **ActualText** or **Language** for supported text properties. **Earlier** and **Later** move a tag one position within its existing supported sibling list. **Undo** and **Redo** affect the local edit session.
 3. **Save As** writes a separate PDF after reopening the staged file, checking the edits and comparing page rasters. Incremental edits preserve the earlier PDF revision. They are unsuitable for redaction and metadata removal.
-4. **Findings** displays targeted accessibility checks. **Report** exports JSON, Markdown or HTML. These are review aids for the implemented rules. Formal accessibility evaluation also requires independent validation and human review.
+4. **Findings** lists targeted accessibility checks. Select a row to read the evidence. Use **Go to evidence**, double-click or press **Enter** to open its object and associated page where available. **Report** exports JSON, Markdown or HTML. Formal accessibility evaluation requires independent validation and human review.
+
+Choose **Tools → Compare accessibility findings…** and select a baseline PDF. Pagivault compares it with the current open document, including pending edits. Results group introduced and resolved findings and count unchanged findings. Matching uses the rule, review level, evidence text, reference, object and page. A rebuilt document can have different object or page identifiers, which can appear as resolved and introduced pairs. A change from **Review** to **Manual** still requires human review.
+
+### Run a local review profile
+
+Choose **Tools → Run accessibility review profile…** and open a local UTF-8 JSON file of up to 32 KiB. The profile applies organization severity choices and justified exclusions to Pagivault's built-in checks. Reports include the active and excluded evidence, the validator and rule-set versions, and a SHA-256 digest of the profile text with the UTF-8 BOM removed.
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "Editorial review",
+  "version": "2026.12",
+  "rules": [
+    {"rule": "PV-LANG", "severity": "warning"},
+    {"rule": "PV-FIGURE", "exclude": true, "reason": "Figures have a separate manual review."}
+  ]
+}
+```
+
+Supported rule IDs are `PV-LANG`, `PV-TITLE`, `PV-STRUCTURE`, `PV-READING-ORDER`, `PV-FIGURE`, `PV-HEADING`, `PV-TABLE-HEADERS`, and `PV-HEADER-ASSOCIATION`. Specify each rule at most once. Severity values are `error`, `warning`, and `info`. Review findings default to error. Manual checks keep their Manual label and informational severity. The `version` field is optional. Each open document can reuse its latest review results until its draft or profile changes.
+
+### Edit heading levels and table header scope
+
+- Select an existing H1–H6 structure tag and choose **Edit → Change heading level…**. Choose a level from 1 to 6. The edit changes the tag role and preserves its content association. Namespaced or role-mapped headings and role-mapped target levels are outside this scope.
+- Select a TH tag in a supported table row and choose **Edit → Change table header scope…**. Choose **Row**, **Column**, or **Both**. Pagivault adds or updates a direct Table attribute dictionary and preserves neighboring attributes such as ColSpan. Indirect, array and class-based attributes are outside this scope.
+- Select a standard TH or TD tag and choose **Edit → Change table cell span…**. Enter its row and column spans, separated by a comma. Select the Table tag and choose **Tools → Inspect table grid** to see each cell's position, span, and object reference in logical row order.
+- Select a standard TH or TD tag and choose **Edit → Assign table headers…**. Enter the object numbers of the associated TH tags in the same table, separated by commas. Use `number:generation` for a nonzero generation. The assignment replaces the cell's existing explicit header list. Pagivault validates each header's unique identifier against the structure IDTree. When identifiers are missing, it can create them and maintain an absent or direct root Names array. Review semantic coverage after assigning the headers. [ISO 32000-1:2008, Table 322](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=565) · [Table 349](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=618)
+- Use **Undo**, **Redo**, and **Save verified copy** to manage and publish the draft. Check headings and header associations in context after changing them.
+
+Grid inspection and span editing support directly tagged standard rows and cells, direct Table attributes, and grids up to 256 by 256. A proposed span must result in a complete rectangular grid without overlaps or cells outside the table. These checks cover logical structure. Compare the grid with the rendered table before publishing. The Table attribute model uses RowSpan and ColSpan with a default of one. [ISO 32000-1:2008, Table 349](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=618)
+
+### Inspect page ParentTree associations
+
+Open a page and choose **Tools → Inspect page ParentTree**. The report shows the page object, its StructParents key, and the matching number-tree entry. For each reported MCID, compare the tag objects that claim it with the ParentTree owner. The statuses distinguish missing and invalid owner slots, conflicting tag claims, and mappings to a different object.
+
+The report compares claims from supported logical tags with the page owner array. Stream-local Form XObject mappings, annotation mappings, and verification that every claim is present in the page content stream require separate checks.
+
+To restore a missing mapping, select the affected tag and choose **Edit → Restore missing ParentTree owner**. Pagivault can fill an existing null slot in a direct owner array when exactly one tag claims the MCID, exactly one supported marked-content sequence uses it on the page, and the key belongs exclusively to that page. This operation supports direct marked-content property dictionaries. It rejects existing owners, shared keys, inline images, XObject paint operators, and ambiguous content. The repair is undoable and goes through **Save verified copy**.
+
+### Group or move an existing structure tag
+
+- Select a standard leaf tag with a resolved page MCID. Choose **Edit → Move tag to a container…**, then enter the object number and optional generation of an existing Sect or Div on the same page. Pagivault appends the tag to that container's children.
+- Choose **Edit → Wrap tag in a new container…** and enter **Sect** or **Div** to create a container at the leaf's current position. The child keeps its object number and marked-content relationship. Save and reopen a verified copy before using a newly created container as the target of a separate move.
+- Select an existing Sect or Div and choose **Edit → Unwrap single-child container** to remove it from the logical tree and keep its child in place. Pagivault accepts a container with one marked-content leaf, no extra attributes and no outside reference. An incremental save retains the earlier PDF revision.
+- The operations require direct arrays of structure siblings and support **Undo** and **Redo**. A logical move can change reading order. Review the result before saving a verified copy.
 
 Use **View** for thumbnails, zoom, rotation and marked-text search. Search covers text recovered from supported marked content and can omit untagged text or text with unsupported font encodings. Each open document keeps its own edits and view state. **Escape** cancels active PDF processing. **File → Recent documents** controls optional path history. Recent paths are off by default.
+
+Choose **View → Expand or collapse structure by category…** to open or close matching branches. Categories use resolved tag roles, including headings, tables, lists, figures, links, form fields and sections.
+
+Choose **View → Find tag type…** to search exact authored types or mapped roles, such as `Diagram` or `Figure`. Select a result to navigate to the tag and its associated page. Use **Edit → Change multiple heading levels…** to select up to 100 numbered headings and assign one level in a single undoable operation.
+
+### Preview reading order and export semantic HTML
+
+Choose **View → Preview tagged reading order** to read the resolved logical structure in the Inspector. The preview identifies tag roles, their PDF objects, and page locations when resolved. Use **View → Go to tagged element** for lists of resolved headings, links, tables, or tagged form fields.
+
+Choose **File → Export semantic HTML…** to write the preview as an offline HTML file. For supported tags Pagivault exports numbered headings, paragraphs, lists, figure descriptions and table structure. Table output keeps valid spans, row groups, supported header scope, and same-table header relationships resolved through the PDF identifier tree. Tagged widget labels are available as text. Form values, clickable destinations, figure images, scripts and other interactive content are excluded. Review notes identify downgraded structure and missing evidence. [W3C WAI table guidance](https://www.w3.org/WAI/tutorials/tables/)
+
+Select a Table tag and choose **Tools → Export tagged table…** for CSV or XLSX. CSV puts merged-cell contents in the first position and leaves the covered positions empty. It prefixes formula-like text with `Text: `. XLSX represents spans as merged cells and stores extracted values as text. Export any nested tables separately.
+
+The preview requires a resolved tag tree and runs on documents up to 500 pages. It shows authored logical order and supported text. Verify results against the PDF and use assistive technology to assess accessibility.
+
+Choose **Tools → Find orphaned structure tags** to audit active indirect objects outside the resolved structure tree. The results show candidate objects and their declared parents. Unreadable objects are counted separately. A container unwrapped by an incremental edit can appear in this report as a retained active object.
 
 ### Edit existing page text
 
@@ -57,12 +118,40 @@ Pagivault accepts supported unencrypted PDFs up to 64 MiB. If a PDF's structure 
 - **Repair EOF** accepts a specific corruption pattern with an intact terminal cross-reference pointer and missing EOF marker. It writes a new verified copy.
 - **Suggestions** runs an optional first-party classifier on supported tagged Latin text. It can flag likely headings, quote an adjacent marked caption for a figure-description review and flag a simple rectangle ordering discrepancy. It abstains where the evidence fails its checks. The scores describe the classifier output, and the labels and descriptions require human review.
 
+## Browse PDF objects
+
+Choose **Tools → Browse PDF objects** or find it with **Ctrl+K**. The browser lists active indirect objects in ascending number order, including their generation and cross-reference location. Use **Previous** and **Next** for groups of 100. Select an object and press **Enter** to open it in the existing Inspector. The desktop lists the current draft while edits are pending.
+
+A byte location points to an uncompressed object. A compressed object's location shows its containing object stream and zero-based position in that stream. The index covers the parser's effective cross-references, including active entries unreachable from the catalog. Free entries and superseded revisions are outside this view. An indexed object may fail to resolve if its body is malformed. PDFs in **Viewing only** mode report that inspection is unavailable.
+
+Use `objects` to list an index page and `object` to inspect an individual object as JSON. Index pages start at 1. The default generation is 0. The `object` result contains `schemaVersion`, `index`, `kind`, `syntax`, `syntaxTruncated` and `streamLength`. Syntax shows at most 16,000 characters. The result includes an encoded stream's length when applicable. This view exposes PDF object values and may include sensitive document strings.
+
 ## CLI
 
 ```powershell
 .\Pagivault-Cli.exe inspect document.pdf
+.\Pagivault-Cli.exe objects document.pdf 1
+.\Pagivault-Cli.exe object document.pdf 8 0
+.\Pagivault-Cli.exe compare-findings baseline.pdf current.pdf
+.\Pagivault-Cli.exe set-heading-level document.pdf headings.pdf 12 1
+.\Pagivault-Cli.exe set-heading-levels document.pdf bulk-headings.pdf 2 "12,27:0"
+.\Pagivault-Cli.exe find-tag-type document.pdf Figure
+.\Pagivault-Cli.exe semantic-preview document.pdf
+.\Pagivault-Cli.exe export-semantic-html document.pdf semantic.html
+.\Pagivault-Cli.exe export-table document.pdf table.xlsx 13
+.\Pagivault-Cli.exe orphan-tags document.pdf
+.\Pagivault-Cli.exe set-header-scope document.pdf header-scope.pdf 15 Row
+.\Pagivault-Cli.exe table-grid document.pdf 13
+.\Pagivault-Cli.exe set-cell-span document.pdf cell-span.pdf 15 1 2
+.\Pagivault-Cli.exe set-cell-headers document.pdf headers.pdf 16 15
+.\Pagivault-Cli.exe parent-tree document.pdf 1
+.\Pagivault-Cli.exe repair-parent-owner document.pdf restored-owner.pdf 9
+.\Pagivault-Cli.exe reparent-tag document.pdf moved-tag.pdf 9 24
+.\Pagivault-Cli.exe wrap-tag document.pdf grouped-tag.pdf 9 Div
+.\Pagivault-Cli.exe unwrap-tag document.pdf unwrapped-tag.pdf 25
 .\Pagivault-Cli.exe structure document.pdf
 .\Pagivault-Cli.exe validate document.pdf --output findings.html
+.\Pagivault-Cli.exe validate-profile document.pdf review-policy.json
 .\Pagivault-Cli.exe batch folder
 .\Pagivault-Cli.exe diff original.pdf edited.pdf --visual
 .\Pagivault-Cli.exe privacy document.pdf
@@ -81,6 +170,12 @@ Pagivault accepts supported unencrypted PDFs up to 64 MiB. If a PDF's structure 
 ```
 
 Commands emit JSON by default. Common exit codes are 0 for successful completion, 1 for identified review items or scoped differences, and 2 for a command or document error. Batch processes top-level PDFs, includes per-file failures and exits 2 if any file failed. Suggestions exit 0 after analysis, including an empty suggestion list. Only compare supported document pairs. A diff can report matching structures and page rasters while the file hashes differ.
+
+`compare-findings` exits 1 when the current PDF introduces a **Review** finding. Manual-only changes exit 0. Keep matched inputs under version control or another known revision history for stable object and page identities.
+
+`orphan-tags` exits 1 when it lists a possible orphan or encounters an unreadable active object.
+
+`validate-profile` emits JSON and exits 1 for active error findings and 2 for invalid inputs. Excluded findings and manual review evidence remain in the report.
 
 Markup coordinates and sizes are percentages measured from the page's top-left. Page arguments start at 1. Image exports without a page number use page 1. Export and markup commands require a new destination file.
 

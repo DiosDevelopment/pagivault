@@ -89,19 +89,13 @@ namespace Pagivault.Windows
             }
             else
             {
-                var mappings = new Dictionary<int, IDictionary<int, string>>();
+                var reader = new TaggedTextReader(document);
                 var seen = new HashSet<Tuple<int, int>>();
                 foreach (var tag in PdfEdits.Flatten(document.Tags))
                 {
                     if (tag.Page < 0 || (requested >= 0 && tag.Page != requested) ||
                         tag.Mcid < 0 || tag.Role == "Figure" || !seen.Add(Tuple.Create(tag.Page, tag.Mcid))) continue;
-                    string text = DocumentAnalysis.Text(tag.Dictionary.Get("ActualText"));
-                    if (string.IsNullOrWhiteSpace(text))
-                    {
-                        IDictionary<int, string> page;
-                        if (!mappings.TryGetValue(tag.Page, out page)) mappings.Add(tag.Page, page = MarkedText.ReadForExport(document, tag.Page));
-                        page.TryGetValue(tag.Mcid, out text);
-                    }
+                    string text = reader.Read(tag);
                     if (text != null && text.Length > 64000) throw new InvalidDataException("One text block exceeds the export budget.");
                     string role = Heading(tag.Role) == 0 ? "P" : tag.Role;
                     append(tag.Page, role, text);
@@ -163,7 +157,7 @@ namespace Pagivault.Windows
             return role != null && role.Length == 2 && role[0] == 'H' && role[1] >= '1' && role[1] <= '6' ? role[1] - '0' : 0;
         }
 
-        private static string Clean(string text)
+        internal static string Clean(string text)
         {
             var result = new StringBuilder(text.Length);
             for (int i = 0; i < text.Length; i++)
@@ -174,10 +168,35 @@ namespace Pagivault.Windows
             return result.ToString();
         }
 
-        private static void WriteEntry(ZipArchive zip, string filename, string value)
+        internal static void WriteEntry(ZipArchive zip, string filename, string value)
         {
             using (var writer = new StreamWriter(zip.CreateEntry(filename, CompressionLevel.Optimal).Open(), new UTF8Encoding(false)))
                 writer.Write(value);
+        }
+    }
+
+    internal sealed class TaggedTextReader
+    {
+        private readonly ClassicPdf document;
+        private readonly Dictionary<int, IDictionary<int, string>> pages = new Dictionary<int, IDictionary<int, string>>();
+        private readonly Queue<int> cachedPages = new Queue<int>();
+
+        internal TaggedTextReader(ClassicPdf document) { this.document = document; }
+
+        internal string Read(PdfTag tag)
+        {
+            if (tag.Page < 0 || tag.Mcid < 0) return null;
+            string actual = DocumentAnalysis.Text(tag.Dictionary.Get("ActualText"));
+            if (!string.IsNullOrWhiteSpace(actual)) return actual;
+            IDictionary<int, string> page;
+            if (!pages.TryGetValue(tag.Page, out page))
+            {
+                if (cachedPages.Count == 16) pages.Remove(cachedPages.Dequeue());
+                pages.Add(tag.Page, page = MarkedText.ReadForExport(document, tag.Page));
+                cachedPages.Enqueue(tag.Page);
+            }
+            string text;
+            return page.TryGetValue(tag.Mcid, out text) ? text : null;
         }
     }
 }

@@ -6,6 +6,10 @@ The active distribution path is `src/Pagivault.Windows`. It uses C# and Windows 
 
 At runtime the desktop and CLI act as brokers. Document processing is in a separate AppContainer and Job Object, with bounded IPC, cancellation and broker-controlled output. The installer uses Windows Installer standard actions and carries the same first-party payload as the portable package. See [ADR 0004](docs/decisions/0004-isolated-windows-worker.md).
 
+The isolated worker evaluates a local review profile against the same built-in findings as ordinary validation. The broker sends the selected JSON as text and receives structured findings, exclusions and provenance. Each open document holds at most one ordinary report and one profiled report for the current draft in memory. The profiled report key includes the rule-set version and a digest of the profile text. A successful edit, undo or redo clears both entries.
+
+Tagged structure operations use the shared edit journal and incremental publication path. Table span checks use a bounded logical grid. Header associations resolve byte-string IDs through the name tree. A page ParentTree repair requires a unique supported marked-content sequence and exclusive key ownership. Save verifies the reopened object relationships and compares page rasters.
+
 ## Python reference implementation
 
 Pagivault implements the initial vertical slice in Python with a local Tk desktop shell. The Windows host provided Python 3.14 and Tk 8.6 with no .NET SDK. This choice keeps the feasibility work executable on the available host. A future application shell can replace Tk independently of document workflow decisions. See [ADR 0001](docs/decisions/0001-pdf-engines.md).

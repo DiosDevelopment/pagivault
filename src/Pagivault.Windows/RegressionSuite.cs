@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Globalization;
@@ -25,6 +26,7 @@ namespace Pagivault.Windows
             Directory.CreateDirectory(output);
             await Feasibility.Run(Path.Combine(output, "classic"));
             await TestModern(output);
+            BuildObjectIndexFixture(output);
             TestAnalysis(output);
             await TestRepair(output);
             await TestMarkupAndFormats(output);
@@ -32,6 +34,14 @@ namespace Pagivault.Windows
             await TestUntaggedPageText(output);
             await TestViewingFallback(output);
             Console.WriteLine("Standalone checks passed: classic and compressed PDF workflows, page markup, five export formats, reporting, local classification, and EOF repair.");
+        }
+
+        private static void BuildObjectIndexFixture(string output)
+        {
+            var original = new ClassicPdf(ClassicPdf.ReadFile(Path.Combine(output, "classic", "original.pdf")));
+            var changes = Enumerable.Range(20, 101).ToDictionary(number => number, number => "null");
+            changes[120] = "(" + new string('A', 17000) + ")";
+            File.WriteAllBytes(Path.Combine(output, "object-index.pdf"), original.Incremental(changes));
         }
 
         private static async Task TestUntaggedPageText(string output)
@@ -279,6 +289,43 @@ namespace Pagivault.Windows
             var source = Complex();
             File.WriteAllBytes(Path.Combine(output, "tagged-table-caption.pdf"), source);
             var pdf = new ClassicPdf(source);
+            var structure = pdf.Catalog.Get("StructTreeRoot");
+            var mapped = pdf.Replace(pdf.Resolve(structure), "RoleMap", "<< /H1 /P >>");
+            File.WriteAllBytes(Path.Combine(output, "mapped-heading.pdf"),
+                pdf.Incremental(new Dictionary<int, string> { { structure.Number, mapped } }));
+            File.WriteAllBytes(Path.Combine(output, "unset-header-scope.pdf"), Complex(false));
+            var header = ClassicPdf.Reference(15, 0);
+            var shared = pdf.Replace(pdf.Resolve(header), "A", "21 0 R");
+            File.WriteAllBytes(Path.Combine(output, "indirect-header-attributes.pdf"), pdf.Incremental(
+                new Dictionary<int, string> { { 15, shared }, { 21, "<< /O /Table /Scope /Column >>" } }));
+            WriteSpanFixtures(pdf, output);
+            var owners = pdf.Resolve(ClassicPdf.Reference(20, 0));
+            var mismatched = pdf.Replace(owners, "Nums", "[3 [8 0 R null 9 0 R 16 0 R 42]]");
+            File.WriteAllBytes(Path.Combine(output, "parent-tree-mismatches.pdf"),
+                pdf.Incremental(new Dictionary<int, string> { { 20, mismatched } }));
+            var duplicated = PdfSyntax.Bytes.GetString(pdf.PageContentBytes(0)) + "/Span <</MCID 1>> BDC EMC\n";
+            string duplicateContent = "<< /Length " + duplicated.Length.ToString(CultureInfo.InvariantCulture) +
+                " >>\nstream\n" + duplicated + "endstream";
+            File.WriteAllBytes(Path.Combine(output, "parent-tree-duplicate-sequence.pdf"),
+                pdf.Incremental(new Dictionary<int, string> { { 4, duplicateContent }, { 20, mismatched } }));
+            File.WriteAllBytes(Path.Combine(output, "parent-tree-shared-key.pdf"),
+                pdf.Incremental(new Dictionary<int, string> { { 20, mismatched }, { 21, "<< /StructParent 3 >>" } }));
+            File.WriteAllBytes(Path.Combine(output, "tag-reparent-source.pdf"), pdf.Incremental(SectionFixture(pdf)));
+            File.WriteAllBytes(Path.Combine(output, "orphan-tags-source.pdf"), pdf.Incremental(new Dictionary<int, string> {
+                { 28, "<< /Type /StructElem /S /P /P 7 0 R >>" },
+                { 29, "<< /S /Span /P 7 0 R >>" },
+                { 30, "<< /S /URI /P 3 0 R >>" },
+                { 31, "<< /S /Span /P 7 1 R >>" },
+            }));
+            var referencedContainer = SectionFixture(pdf);
+            referencedContainer[7] = pdf.Replace(pdf.Resolve(ClassicPdf.Reference(7, 0)), "K", "[8 0 R 12 0 R 13 0 R 24 0 R]");
+            referencedContainer[9] = pdf.Replace(pdf.Resolve(ClassicPdf.Reference(9, 0)), "P", "24 0 R");
+            referencedContainer[24] = "<< /Type /StructElem /S /Sect /P 7 0 R /K [9 0 R] >>";
+            referencedContainer[27] = "<< /SE 24 0 R >>";
+            File.WriteAllBytes(Path.Combine(output, "tag-container-referenced.pdf"), pdf.Incremental(referencedContainer));
+            WriteHeaderAssociationFixtures(pdf, output);
+            WriteHeadingBatchFixture(pdf, output);
+            WriteSemanticFixtures(pdf, output);
             var table = PdfEdits.Flatten(pdf.Tags).Single(tag => tag.Role == "TH");
             Require(ClassicPdf.Named(DocumentAnalysis.TableAttribute(pdf, table, "Scope"), "Column"), "Table header scope missing.");
             var rules = DocumentAnalysis.Validate(pdf);
@@ -305,6 +352,116 @@ namespace Pagivault.Windows
             }
         }
 
+        private static void WriteSpanFixtures(ClassicPdf pdf, string output)
+        {
+            var table = pdf.Resolve(ClassicPdf.Reference(13, 0));
+            var row = pdf.Resolve(ClassicPdf.Reference(14, 0));
+            var header = pdf.Resolve(ClassicPdf.Reference(15, 0));
+            var common = new Dictionary<int, string> {
+                { 13, pdf.Replace(table, "K", "[14 0 R 21 0 R]") },
+                { 15, pdf.Replace(header, "A", "<< /O /Table /Scope /Column >>") },
+                { 21, "<< /Type /StructElem /S /TR /P 13 0 R /K [22 0 R] >>" },
+                { 22, "<< /Type /StructElem /S /TD /P 21 0 R >>" },
+            };
+            File.WriteAllBytes(Path.Combine(output, "row-span-repair.pdf"), pdf.Incremental(common));
+            common[14] = pdf.Replace(row, "K", "[15 0 R]");
+            common[21] = "<< /Type /StructElem /S /TR /P 13 0 R /K [22 0 R 23 0 R] >>";
+            common[23] = "<< /Type /StructElem /S /TD /P 21 0 R >>";
+            common[20] = pdf.Replace(pdf.Resolve(ClassicPdf.Reference(20, 0)), "Nums", "[3 [8 0 R null 12 0 R]]");
+            foreach (var section in SectionFixture(pdf)) common.Add(section.Key, section.Value);
+            File.WriteAllBytes(Path.Combine(output, "column-span-repair.pdf"), pdf.Incremental(common));
+        }
+
+        private static Dictionary<int, string> HeaderIdObjects(ClassicPdf pdf)
+        {
+            var root = pdf.Resolve(ClassicPdf.Reference(6, 0));
+            return new Dictionary<int, string> {
+                { 6, pdf.Replace(root, "IDTree", "25 0 R") },
+                { 25, "<< /Kids [26 0 R] >>" },
+                { 26, "<< /Limits [<48454144002D41> <48454144002D41>] /Names [<48454144002D41> 15 0 R] >>" },
+            };
+        }
+
+        private static void WriteSemanticFixtures(ClassicPdf pdf, string output)
+        {
+            var content = new StringBuilder(PdfSyntax.Bytes.GetString(pdf.PageContentBytes(0)));
+            string[] roles = { "Caption", "TH", "TD", "TD", "LI", "LI", "Link" };
+            string[] text = { "Measurements", "Group", "<b>7 & 9</b>", "Twenty", "First entry", "Second entry", "External address" };
+            for (int i = 0; i < roles.Length; i++)
+                content.AppendFormat(CultureInfo.InvariantCulture, "/{0} <</MCID {1}>> BDC\nBT /F1 9 Tf 45 {2} Td ({3}) Tj ET\nEMC\n",
+                    roles[i], i + 3, 125 - i * 12, text[i]);
+            var changes = HeaderIdObjects(pdf);
+            changes[1] = pdf.Replace(pdf.Resolve(ClassicPdf.Reference(1, 0)), "AcroForm", "<< /Fields [41 0 R] >>");
+            changes[3] = pdf.Replace(pdf.Resolve(ClassicPdf.Reference(3, 0)), "Annots", "[19 0 R 41 0 R]");
+            changes[4] = "<< /Length " + content.Length.ToString(CultureInfo.InvariantCulture) + " >>\nstream\n" + content + "endstream";
+            var root = new PdfSyntax(PdfSyntax.Bytes.GetBytes(changes[6]), 0, changes[6].Length).Read();
+            changes[6] = pdf.Replace(root, "ParentTreeNextKey", "5");
+            changes[7] = "<< /Type /StructElem /S /Document /P 6 0 R /K [8 0 R 9 0 R 12 0 R 13 0 R 35 0 R 38 0 R 39 0 R] /Pg 3 0 R >>";
+            changes[8] = "<< /Type /StructElem /S /Figure /P 7 0 R /K 0 /Alt (<img src=x onerror=alert>) >>";
+            changes[13] = "<< /Type /StructElem /S /Table /P 7 0 R /K [33 0 R 30 0 R 31 0 R] >>";
+            changes[14] = "<< /Type /StructElem /S /TR /P 30 0 R /K [15 0 R] >>";
+            changes[15] = "<< /Type /StructElem /S /TH /P 14 0 R /K 4 /ID <48454144002D41> /A << /O /Table /Scope /Column /ColSpan 2 >> >>";
+            changes[16] = "<< /Type /StructElem /S /TD /P 32 0 R /K 5 /A << /O /Table /Headers [<48454144002D41>] >> >>";
+            changes[20] = "<< /Limits [3 4] /Nums [3 [8 0 R 9 0 R 12 0 R 33 0 R 15 0 R 16 0 R 34 0 R 36 0 R 37 0 R 38 0 R] 4 39 0 R] >>";
+            changes[30] = "<< /Type /StructElem /S /THead /P 13 0 R /K [14 0 R] >>";
+            changes[31] = "<< /Type /StructElem /S /TBody /P 13 0 R /K [32 0 R] >>";
+            changes[32] = "<< /Type /StructElem /S /TR /P 31 0 R /K [16 0 R 34 0 R] >>";
+            changes[33] = "<< /Type /StructElem /S /Caption /P 13 0 R /K 3 >>";
+            changes[34] = "<< /Type /StructElem /S /TD /P 32 0 R /K 6 >>";
+            changes[35] = "<< /Type /StructElem /S /L /P 7 0 R /K [36 0 R 37 0 R] /A << /O /List /ListNumbering /Decimal >> >>";
+            changes[36] = "<< /Type /StructElem /S /LI /P 35 0 R /K 7 >>";
+            changes[37] = "<< /Type /StructElem /S /LI /P 35 0 R /K 8 >>";
+            changes[38] = "<< /Type /StructElem /S /Link /P 7 0 R /K 9 /A << /S /URI /URI (https://example.invalid) >> >>";
+            changes[39] = "<< /Type /StructElem /S /Form /P 7 0 R /K << /Type /OBJR /Obj 41 0 R /Pg 3 0 R >> >>";
+            changes[41] = "<< /Type /Annot /Subtype /Widget /FT /Tx /Rect [85 29 170 47] /P 3 0 R " +
+                "/T (internal field name) /TU (Sample display label) /V (PRIVATE FIELD VALUE) /StructParent 4 >>";
+            File.WriteAllBytes(Path.Combine(output, "semantic-preview.pdf"), pdf.Incremental(changes));
+            string identifiers = changes[26];
+            changes[26] = "<< /Limits [<48454144002D41> <48454144002D41>] /Names [<48454144002D41> 16 0 R] >>";
+            File.WriteAllBytes(Path.Combine(output, "semantic-invalid-headers.pdf"), pdf.Incremental(changes));
+            changes[26] = identifiers;
+            changes[16] = "<< /Type /StructElem /S /TD /P 32 0 R /K 5 /ActualText (_x003D_ \"quoted\") >>";
+            changes[34] = "<< /Type /StructElem /S /TD /P 32 0 R /K 6 /ActualText (=2+2) >>";
+            File.WriteAllBytes(Path.Combine(output, "spreadsheet-table.pdf"), pdf.Incremental(changes));
+        }
+
+        private static void WriteHeadingBatchFixture(ClassicPdf pdf, string output)
+        {
+            string content = PdfSyntax.Bytes.GetString(pdf.PageContentBytes(0)) +
+                "/H4 <</MCID 3>> BDC\nBT /F1 9 Tf 0 g 45 125 Td (Results) Tj ET\nEMC\n";
+            var root = pdf.Resolve(ClassicPdf.Reference(7, 0));
+            var owners = pdf.Resolve(ClassicPdf.Reference(20, 0));
+            var changes = new Dictionary<int, string> {
+                { 4, "<< /Length " + content.Length.ToString(CultureInfo.InvariantCulture) + " >>\nstream\n" + content + "endstream" },
+                { 7, pdf.Replace(root, "K", "[8 0 R 9 0 R 12 0 R 27 0 R 13 0 R]") },
+                { 20, pdf.Replace(owners, "Nums", "[3 [8 0 R 9 0 R 12 0 R 27 0 R]]") },
+                { 27, "<< /Type /StructElem /S /H4 /P 7 0 R /K 3 >>" },
+            };
+            File.WriteAllBytes(Path.Combine(output, "headings-batch.pdf"), pdf.Incremental(changes));
+        }
+
+        private static void WriteHeaderAssociationFixtures(ClassicPdf pdf, string output)
+        {
+            var changes = HeaderIdObjects(pdf);
+            var header = pdf.Resolve(ClassicPdf.Reference(15, 0));
+            changes[15] = pdf.Replace(header, "ID", "<48454144002D41>");
+            File.WriteAllBytes(Path.Combine(output, "table-header-id.pdf"), pdf.Incremental(changes));
+            changes[16] = pdf.Replace(pdf.Resolve(ClassicPdf.Reference(16, 0)), "ID", "<48454144002D41>");
+            File.WriteAllBytes(Path.Combine(output, "table-header-id-duplicate.pdf"), pdf.Incremental(changes));
+            changes.Remove(16);
+            changes[26] = "<< /Limits [<48454144002D41> <48454144002D41>] /Names [<48454144002D41> 16 0 R] >>";
+            File.WriteAllBytes(Path.Combine(output, "table-header-id-mismatched.pdf"), pdf.Incremental(changes));
+        }
+
+        private static Dictionary<int, string> SectionFixture(ClassicPdf pdf)
+        {
+            var root = pdf.Resolve(ClassicPdf.Reference(7, 0));
+            return new Dictionary<int, string> {
+                { 7, pdf.Replace(root, "K", "[8 0 R 9 0 R 12 0 R 13 0 R 24 0 R]") },
+                { 24, "<< /Type /StructElem /S /Sect /P 7 0 R /K [] >>" },
+            };
+        }
+
         private static async Task TestRepair(string output)
         {
             var source = Feasibility.Fixture();
@@ -319,7 +476,7 @@ namespace Pagivault.Windows
                 new ClassicPdf(repaired).Pages.Count == 1, "Repair altered original bytes or created an invalid output.");
         }
 
-        private static byte[] Complex()
+        private static byte[] Complex(bool includeHeaderAttributes = true)
         {
             const string content = "/Figure <</MCID 0>> BDC\n0 .4 .55 rg 45 195 110 65 re f\nEMC\n" +
                 "/Caption <</MCID 1>> BDC\nBT /F1 9 Tf 0 g 45 175 Td (Figure 7: Blue rectangle showing baseline) Tj ET\nEMC\n" +
@@ -340,7 +497,8 @@ namespace Pagivault.Windows
                 "<< /Type /StructElem /S /H3 /P 7 0 R /K 2 >>",
                 "<< /Type /StructElem /S /Table /P 7 0 R /K [14 0 R] >>",
                 "<< /Type /StructElem /S /TR /P 13 0 R /K [15 0 R 16 0 R] >>",
-                "<< /Type /StructElem /S /TH /P 14 0 R /A << /O /Table /Scope /Column /ColSpan 2 >> >>",
+                "<< /Type /StructElem /S /TH /P 14 0 R" +
+                    (includeHeaderAttributes ? " /A << /O /Table /Scope /Column /ColSpan 2 >>" : "") + " >>",
                 "<< /Type /StructElem /S /TD /P 14 0 R >>",
                 "<< /Type /Filespec /F (notes.txt) /EF << /F 18 0 R >> >>",
                 "<< /Type /EmbeddedFile /Length 6 >>\nstream\nNotes\nendstream",

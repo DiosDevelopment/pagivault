@@ -25,6 +25,9 @@ namespace Pagivault.Windows
         public string ActualText { get; set; }
         public string Dictionary { get; set; }
         public string TableDetails { get; set; }
+        public string HeaderScope { get; set; }
+        public int? RowSpan { get; set; }
+        public int? ColSpan { get; set; }
         public TagSnapshot[] Children { get; set; }
     }
 
@@ -59,6 +62,10 @@ namespace Pagivault.Windows
         public int Generation { get; set; }
         public string Value { get; set; }
         public int Step { get; set; }
+        public int RowSpan { get; set; }
+        public int ColSpan { get; set; }
+        public int TargetNumber { get; set; }
+        public int TargetGeneration { get; set; }
         public int Page { get; set; }
         public double X { get; set; }
         public double Y { get; set; }
@@ -89,6 +96,25 @@ namespace Pagivault.Windows
         public RegionSnapshot[] Tags { get; set; }
         public TextArea[] Text { get; set; }
         public double Zoom { get; set; }
+    }
+
+    internal sealed class ObjectIndexRow
+    {
+        public ObjectIndexRow() { }
+        public int Number { get; set; }
+        public int Generation { get; set; }
+        public int? ByteOffset { get; set; }
+        public int? ObjectStream { get; set; }
+        public int? StreamIndex { get; set; }
+    }
+
+    internal sealed class ObjectIndexPage
+    {
+        internal const int PageSize = 100;
+        public ObjectIndexPage() { }
+        public int Page { get; set; }
+        public int Total { get; set; }
+        public ObjectIndexRow[] Objects { get; set; }
     }
 
     internal sealed class WorkerRequest
@@ -130,6 +156,16 @@ namespace Pagivault.Windows
         public ReportData() { }
         public int Pages { get; set; }
         public Finding[] Findings { get; set; }
+    }
+
+    internal sealed class FindingDelta
+    {
+        public FindingDelta() { }
+        public int SchemaVersion { get; set; }
+        public string Scope { get; set; }
+        public int UnchangedCount { get; set; }
+        public Finding[] Introduced { get; set; }
+        public Finding[] Resolved { get; set; }
     }
 
     internal sealed class ExportTextBlock
@@ -230,6 +266,8 @@ namespace Pagivault.Windows
         private readonly byte[] source;
         private readonly List<WorkerEdit> history = new List<WorkerEdit>();
         private readonly Dictionary<int, TextArea[]> recognized = new Dictionary<int, TextArea[]>();
+        private Tuple<DocumentSnapshot, ReportData> cachedReport;
+        private Tuple<DocumentSnapshot, string, ProfileReview> cachedProfile;
         private int position;
         internal DocumentSnapshot Snapshot { get; private set; }
         internal int Count { get { return position; } }
@@ -266,6 +304,8 @@ namespace Pagivault.Windows
             history.Add(command);
             position++;
             Snapshot = snapshot;
+            cachedReport = null;
+            cachedProfile = null;
             return preview;
         }
 
@@ -280,6 +320,8 @@ namespace Pagivault.Windows
                 ? await Display(new WorkerRequest { Edits = events }, previewPage, zoom, rotation, cancellation) : null;
             position = next;
             Snapshot = snapshot;
+            cachedReport = null;
+            cachedProfile = null;
             return preview;
         }
 
@@ -434,9 +476,69 @@ namespace Pagivault.Windows
             return WorkerWire.Text(await WorkerWire.Data(operation, request, source, cancellation));
         }
 
-        internal Task<ReportData> Report(CancellationToken cancellation)
+        internal async Task<ReportData> Report(CancellationToken cancellation)
         {
-            return WorkerWire.Request<ReportData>("report-data", Current(), source, null, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            var snapshot = Snapshot;
+            var cached = cachedReport;
+            if (cached != null && cached.Item1 == snapshot) return cached.Item2;
+            var report = await WorkerWire.Request<ReportData>("report-data", Current(), source, null, cancellation);
+            if (snapshot == Snapshot) cachedReport = Tuple.Create(snapshot, report);
+            return report;
+        }
+
+        internal async Task<ProfileReview> ValidateProfile(string profile, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var snapshot = Snapshot;
+            string key = DocumentAnalysis.RuleSetVersion + ":" + Cli.Fingerprint(WorkerWire.Bytes(profile));
+            var cached = cachedProfile;
+            if (cached != null && cached.Item1 == snapshot && cached.Item2 == key) return cached.Item3;
+            var request = Current();
+            request.Format = profile;
+            var report = await WorkerWire.Request<ProfileReview>("validate-profile", request, source, null, cancellation);
+            if (snapshot == Snapshot) cachedProfile = Tuple.Create(snapshot, key, report);
+            return report;
+        }
+
+        internal Task<FindingDelta> CompareFindings(byte[] baseline, CancellationToken cancellation)
+        {
+            return WorkerWire.Request<FindingDelta>("compare-findings", Current(), source, baseline, cancellation);
+        }
+
+        internal Task<ObjectIndexPage> BrowseObjects(int page, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = page;
+            return WorkerWire.Request<ObjectIndexPage>("objects", request, source, null, cancellation);
+        }
+
+        internal Task<TableGrid> ReadTableGrid(int number, int generation, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Number = number;
+            request.Generation = generation;
+            return WorkerWire.Request<TableGrid>("table-grid", request, source, null, cancellation);
+        }
+
+        internal Task<TableExportData> ExportTable(int number, int generation, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Number = number;
+            request.Generation = generation;
+            return WorkerWire.Request<TableExportData>("export-table", request, source, null, cancellation);
+        }
+
+        internal Task<ParentTreePage> ReadParentTree(int page, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = page;
+            return WorkerWire.Request<ParentTreePage>("parent-tree", request, source, null, cancellation);
+        }
+
+        internal Task<OrphanTagReport> ReadOrphanTags(CancellationToken cancellation)
+        {
+            return WorkerWire.Request<OrphanTagReport>("orphan-tags", Current(), source, null, cancellation);
         }
 
         internal Task<ExportTextBlock[]> ExportText(int page, CancellationToken cancellation)
@@ -444,6 +546,11 @@ namespace Pagivault.Windows
             var request = Current();
             request.Page = page;
             return WorkerWire.Request<ExportTextBlock[]>("export-text", request, source, null, cancellation);
+        }
+
+        internal Task<SemanticPreviewData> ReadSemantics(CancellationToken cancellation)
+        {
+            return WorkerWire.Request<SemanticPreviewData>("semantic-preview", Current(), source, null, cancellation);
         }
 
         internal async Task Save(string destination, CancellationToken cancellation)
