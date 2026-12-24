@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.2.0',
+    [string]$Version = '1.3.0',
     [ValidateSet('x64','x86')][string]$Architecture = 'x64',
     [string]$OutputDirectory
 )
@@ -75,7 +75,8 @@ function Text-Msi([string]$Text) {
 $entries = @(
     @{ Key = 'DesktopExe'; Component = 'Desktop'; Name = 'Pagivault.exe'; Short = 'PAGIVLT.EXE' },
     @{ Key = 'ConsoleExe'; Component = 'Console'; Name = 'Pagivault-Cli.exe'; Short = 'PAGIVCLI.EXE' },
-    @{ Key = 'SoftwareLicense'; Component = 'License'; Name = 'LICENSE.txt'; Short = 'LICENSE.TXT' }
+    @{ Key = 'SoftwareLicense'; Component = 'License'; Name = 'LICENSE.txt'; Short = 'LICENSE.TXT' },
+    @{ Key = 'FontDataNotices'; Component = 'FontNotices'; Name = 'FONT_DATA_NOTICES.txt'; Short = 'FONTDATA.TXT' }
 )
 $cabSpec = @(
     '.OPTION EXPLICIT',
@@ -90,7 +91,7 @@ $cabSpec = @(
 foreach ($entry in $entries) {
     $source = Join-Path $payload $entry.Name
     if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Build the standalone payload first. Missing $($entry.Name)." }
-    if ($entry.Key -ne 'SoftwareLicense' -and [Diagnostics.FileVersionInfo]::GetVersionInfo($source).FileVersion -ne "$Version.0") {
+    if ($entry.Component -in 'Desktop','Console' -and [Diagnostics.FileVersionInfo]::GetVersionInfo($source).FileVersion -ne "$Version.0") {
         throw "The executable version for $($entry.Name) does not match MSI version $Version."
     }
     $cabSpec += """$source"" $($entry.Key)"
@@ -149,7 +150,7 @@ try {
         Query-Msi "INSERT INTO FeatureComponents (Feature_,Component_) VALUES ('Main','$($entry.Component)')"
         $size = (Get-Item -LiteralPath (Join-Path $payload $entry.Name)).Length
         $fileName = if ($entry.Name -ceq $entry.Short) { $entry.Name } else { "$($entry.Short)|$($entry.Name)" }
-        if ($entry.Key -eq 'SoftwareLicense') {
+        if ($entry.Component -notin 'Desktop','Console') {
             Query-Msi "INSERT INTO File (File,Component_,FileName,FileSize,Attributes,Sequence) VALUES ('$($entry.Key)','$($entry.Component)','$fileName',$size,16384,$seq)"
         } else {
             Query-Msi "INSERT INTO File (File,Component_,FileName,FileSize,Version,Attributes,Sequence) VALUES ('$($entry.Key)','$($entry.Component)','$fileName',$size,'$Version.0',16384,$seq)"

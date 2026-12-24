@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -22,6 +23,8 @@ namespace Pagivault.Windows
         private readonly Dictionary<int, PdfValue> modifiedGrids = new Dictionary<int, PdfValue>();
         private readonly Dictionary<int, int> repairedMcids = new Dictionary<int, int>();
         private readonly HashSet<int> removedContainers = new HashSet<int>();
+        private readonly HashSet<int> tabOrderPages = new HashSet<int>();
+        private readonly Dictionary<int, HashSet<string>> widgetScope = new Dictionary<int, HashSet<string>>();
         private readonly Dictionary<int, PageMarkup> markup = new Dictionary<int, PageMarkup>();
         private readonly Dictionary<int, PageTextEditor> text = new Dictionary<int, PageTextEditor>();
 
@@ -59,7 +62,13 @@ namespace Pagivault.Windows
 
         private byte[] Candidate()
         {
-            if (!HasVisualEdits) return source.Incremental(changes);
+            if (!HasVisualEdits)
+            {
+                var remaining = changes.Keys.Where(key => !widgetScope.ContainsKey(key)).ToArray();
+                return source.Incremental(changes, remaining.Length != 0 && remaining.All(tabOrderPages.Contains),
+                    widgetScope.Count == 0 ? null : widgetScope);
+            }
+            if (widgetScope.Count != 0) throw new InvalidDataException("Save the widget association edits before adding visual edits.");
             var pending = new Dictionary<int, string>(changes);
             var streams = new Dictionary<int, string>();
             int next = NextNewObjectNumber();
@@ -275,22 +284,304 @@ namespace Pagivault.Windows
         {
             var location = source.FindMissingParentOwner(tag);
             int mcid = tag.ClaimedMcid.Value;
+            RestoreDirectOwnerSlot(location, mcid, tag.Reference);
+            repairedMcids[tag.Reference.Number] = mcid;
+        }
+
+        internal void RepairFormOwner(PdfTag tag, PdfValue target, int? mcid)
+        {
+            var repair = source.FindMissingFormOwner(tag, target, mcid);
+            var location = repair.Entry;
+            if (location.Owners.Kind == "reference")
+            {
+                var reference = location.Owners;
+                var array = PendingDictionary(reference, source.Resolve(reference));
+                string expected = RestoreNullSlot(array, repair.Mcid, tag.Reference);
+                changes[reference.Number] = expected;
+                expectations[reference.Number + ":owners"] = copy =>
+                {
+                    if (copy.Raw(copy.Resolve(reference)) != expected)
+                        throw new InvalidDataException("The restored owner array changed during reopening.");
+                };
+            }
+            else RestoreDirectOwnerSlot(location, repair.Mcid, tag.Reference);
+            expectations["form-owner:" + repair.Form.Number + ":" + repair.Mcid] = copy =>
+            {
+                copy.CheckFormRepairAssociation(repair.Page, repair.Form, repair.Mcid, tag.Reference, "matched");
+                MarkedContentAudit.RequireUniqueFormSequence(copy, repair.Page, repair.Form, repair.Mcid);
+                copy.RequireNoAnnotationAppearanceInvocation(repair.Form);
+            };
+        }
+
+        internal void RepairAnnotationOwner(PdfTag tag, PdfValue target)
+        {
+            var draft = Preview();
+            var current = Flatten(draft.Tags).SingleOrDefault(item => ClassicPdf.Same(item.Reference, tag.Reference));
+            if (current == null) throw new InvalidDataException("The structure tag no longer exists in the draft.");
+            ApplyAnnotationOwner(draft, draft.FindMissingAnnotationOwner(current, target), current.Reference);
+        }
+
+        internal void RepairWidgetAssociation(PdfTag tag, PdfValue target)
+        {
+            var draft = Preview();
+            var current = Flatten(draft.Tags).SingleOrDefault(item => ClassicPdf.Same(item.Reference, tag.Reference));
+            if (current == null || current.Role != "Form" || !ClassicPdf.Named(current.Dictionary.Get("S"), "Form") ||
+                !draft.CanUseStandardRole(current, "Form"))
+                throw new InvalidDataException("Select a standard Form structure tag.");
+            var inventory = draft.InspectFormAccessibility();
+            var widget = inventory.Fields.Where(field => field.Role != "unknown").SelectMany(field => field.Widgets)
+                .SingleOrDefault(row => row.Object == DocumentAnalysis.ObjectLabel(target));
+            if (!inventory.Complete || widget == null || widget.Membership != "on-page")
+                throw new InvalidDataException("Choose a widget with verified membership in a standard AcroForm and on one page.");
+            if (widget.StructureStatus == "no-claim")
+            {
+                var binding = draft.InspectLinkBinding(target, false, "Widget");
+                var kids = draft.ReadTabEntry(current.Dictionary, "K");
+                var children = TagChildValues(kids).ToArray();
+                if ((current.Page >= 0 && current.Page != binding.Page) ||
+                    children.Any(item => ClassicPdf.Named(draft.Dereference(item).Get("Type"), "OBJR")))
+                    throw new InvalidDataException("Choose a Form tag on the widget's page without an existing object claim.");
+                var root = draft.StructureRootReference;
+                if (draft.ReadTabEntry(draft.Resolve(root), "ParentTree") == null)
+                {
+                    if (!draft.CanInitializeLinkParentTree())
+                        throw new InvalidDataException("The document has existing ownership claims without a usable ParentTree.");
+                    Patch(root, draft.Resolve(root), "ParentTree", "<< /Nums [] >>");
+                    AllowWidgetKeys(root, "ParentTree");
+                }
+                string claim = "<< /Type /OBJR /Pg " + DocumentAnalysis.ObjectLabel(draft.Pages[binding.Page]) +
+                    " /Obj " + DocumentAnalysis.ObjectLabel(target) + " >>";
+                string updated = children.Length == 0 ? claim : "[" + string.Join(" ", children.Select(draft.Raw)) + " " + claim + "]";
+                Patch(current.Reference, current.Dictionary, "K", updated);
+                AllowWidgetKeys(current.Reference, "K");
+                draft = Preview();
+                current = Flatten(draft.Tags).Single(item => ClassicPdf.Same(item.Reference, tag.Reference));
+            }
+            else if (widget.FormTag != DocumentAnalysis.ObjectLabel(current.Reference))
+                throw new InvalidDataException("The widget has an existing or ambiguous claim outside the selected tag.");
+
+            ApplyAnnotationOwner(draft, draft.FindMissingAnnotationOwner(current, target, true), current.Reference, true);
+            expectations["widget-field:" + target.Number] = copy =>
+            {
+                var verified = copy.InspectFormAccessibility();
+                if (!verified.Complete || !verified.Fields.SelectMany(field => field.Widgets).Any(row => row.Object == widget.Object &&
+                    row.Page == widget.Page && row.FormTag == DocumentAnalysis.ObjectLabel(tag.Reference) && row.StructureStatus == "matched"))
+                    throw new InvalidDataException("The repaired widget association did not survive reopening.");
+            };
+        }
+
+        private void AllowWidgetKeys(PdfValue reference, params string[] keys)
+        {
+            HashSet<string> allowed;
+            if (!widgetScope.TryGetValue(reference.Number, out allowed)) widgetScope.Add(reference.Number, allowed = new HashSet<string>(StringComparer.Ordinal));
+            allowed.UnionWith(keys);
+        }
+
+        internal void EditLinkDescription(PdfValue tag, PdfValue target, string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) throw new InvalidDataException("Enter a description that identifies the link.");
+            var draft = Preview();
+            var current = Flatten(draft.Tags).SingleOrDefault(item => ClassicPdf.Same(item.Reference, tag));
+            if (!IsStandardLink(draft, current)) throw new InvalidDataException("Select a standard Link structure tag.");
+            var dictionary = target == null ? current.Dictionary : draft.ResolveOwnedLinkAnnotation(tag, target);
+            string key = target == null ? "Alt" : "Contents";
+            var existing = dictionary.Get(key);
+            if (existing != null && draft.ReadLinkDescription(existing) == null)
+                throw new InvalidDataException("The existing /" + key + " description must resolve to a PDF string.");
+            Set(target ?? tag, dictionary, key, value);
+            if (target != null && !expectations.ContainsKey("link-annotation-content:" + target.Number))
+                VerifyLinkAnnotationProperties(draft, target, dictionary, false);
+        }
+
+        internal void BindLinkAnnotation(PdfValue tag, PdfValue target, bool move)
+        {
+            var draft = Preview();
+            var link = draft.InspectLinkBinding(target, move);
+            var annotation = draft.Resolve(target);
+            var tags = Flatten(draft.Tags).ToArray();
+            var destination = tags.SingleOrDefault(item => ClassicPdf.Same(item.Reference, tag));
+            if (!IsStandardLink(draft, destination) || !HasEditableLinkKids(draft, destination) || ClassicPdf.Same(link.PriorOwner, tag) ||
+                (destination.Page >= 0 && destination.Page != link.Page) ||
+                TagChildValues(destination.Dictionary.Get("K")).Any(item => ClassicPdf.Named(draft.Dereference(item).Get("Type"), "OBJR")))
+                throw new InvalidDataException("Choose a standard Link tag on the annotation's page with no existing object claim.");
+            string objectReference = "<< /Type /OBJR /Pg " + DocumentAnalysis.ObjectLabel(draft.Pages[link.Page]) +
+                " /Obj " + DocumentAnalysis.ObjectLabel(target) + " >>";
+            if (move)
+            {
+                var prior = tags.SingleOrDefault(item => ClassicPdf.Same(item.Reference, link.PriorOwner));
+                if (!IsStandardLink(draft, prior) || !HasEditableLinkKids(draft, prior))
+                    throw new InvalidDataException("The existing owner must be a standard Link tag with supported children.");
+                var origin = prior.Dictionary.Get("K");
+                var claim = TagChildValues(origin).Single(item =>
+                {
+                    var node = draft.Dereference(item);
+                    return ClassicPdf.Named(node.Get("Type"), "OBJR") && ClassicPdf.Same(node.Get("Obj"), target);
+                });
+                var claimDictionary = draft.Dereference(claim);
+                objectReference = claimDictionary.Get("Pg") == null && destination.Page != link.Page ?
+                    draft.Replace(claimDictionary, "Pg", DocumentAnalysis.ObjectLabel(draft.Pages[link.Page])) : draft.Raw(claim);
+                SetLinkKids(prior, origin.Items == null ? "[]" : ReplaceRange(origin, claim, " "));
+            }
+            else if (draft.Resolve(draft.StructureRootReference).Get("ParentTree") == null)
+            {
+                if (!draft.CanInitializeLinkParentTree())
+                    throw new InvalidDataException("A new ParentTree can be initialized only when the document has no existing content ownership claims.");
+                var tree = ClassicPdf.Reference(NextNewObjectNumber(), 0);
+                changes.Add(tree.Number, "<< /Nums [] >>");
+                Patch(draft.StructureRootReference, draft.Resolve(draft.StructureRootReference), "ParentTree", DocumentAnalysis.ObjectLabel(tree));
+            }
+
+            var children = destination.Dictionary.Get("K");
+            string updated = children == null || children.Kind == "null" ? objectReference : children.Items == null ?
+                "[" + draft.Raw(children) + " " + objectReference + "]" :
+                PdfSyntax.Bytes.GetString(children.Buffer, children.Start, children.End - children.Start - 1) + " " + objectReference + "]";
+            SetLinkKids(destination, updated);
+            if (move) ApplyAnnotationOwner(draft, link.Transfer, tag);
+            else RepairAnnotationOwner(destination, target);
+            VerifyLinkAnnotationProperties(draft, target, annotation, !move);
+        }
+
+        private void VerifyLinkAnnotationProperties(ClassicPdf draft, PdfValue target, PdfValue annotation, bool addedOwnerKey)
+        {
+            string contentsEdit = target.Number + ":Contents";
+            expectations["link-annotation-content:" + target.Number] = copy =>
+            {
+                var saved = copy.Resolve(target);
+                bool changedContents = expectations.ContainsKey(contentsEdit);
+                int additions = (addedOwnerKey ? 1 : 0) + (changedContents && annotation.Get("Contents") == null ? 1 : 0);
+                if (saved.Entries.Count != annotation.Entries.Count + additions || annotation.Entries.Any(pair =>
+                    !(changedContents && pair.Key == "Contents") && RawValue(copy, saved, pair.Key) != draft.Raw(pair.Value)))
+                    throw new InvalidDataException("The link annotation's original properties changed during reopening.");
+            };
+        }
+
+        private static bool IsStandardLink(ClassicPdf document, PdfTag tag)
+        {
+            return tag != null && tag.Role == "Link" && ClassicPdf.Named(tag.Dictionary.Get("S"), "Link") &&
+                document.CanUseStandardRole(tag, "Link");
+        }
+
+        private static bool HasEditableLinkKids(ClassicPdf document, PdfTag tag)
+        {
+            var kids = tag.Dictionary.Get("K");
+            return kids == null || kids.Items != null || document.Dereference(kids).Items == null;
+        }
+
+        private static IEnumerable<PdfValue> TagChildValues(PdfValue value)
+        {
+            return value == null ? Enumerable.Empty<PdfValue>() : value.Items ?? (IEnumerable<PdfValue>)new[] { value };
+        }
+
+        private void SetLinkKids(PdfTag tag, string children)
+        {
+            Patch(tag.Reference, tag.Dictionary, "K", children);
+            expectations[tag.Reference.Number + ":K"] = copy =>
+            {
+                if (RawValue(copy, copy.Resolve(tag.Reference), "K") != children)
+                    throw new InvalidDataException("The Link structure content changed during reopening.");
+            };
+        }
+
+        private void ApplyAnnotationOwner(ClassicPdf draft, AnnotationOwnerRepair repair, PdfValue tag, bool widget = false)
+        {
+            var nodeDictionary = draft.Resolve(repair.Leaf);
+            var leaf = repair.DirectRoot ? nodeDictionary.Get("ParentTree") : nodeDictionary;
+            var nums = leaf.Get("Nums");
+            string owner = DocumentAnalysis.ObjectLabel(tag);
+            string expected;
+            if (repair.ExistingSlot.HasValue)
+                expected = ReplaceRange(nums, nums.Items[repair.ExistingSlot.Value], owner);
+            else
+            {
+                int insertion = nums.End - 1;
+                for (int index = 0; index < nums.Items.Count; index += 2)
+                {
+                    if (nums.Items[index].Integer() <= repair.Key) continue;
+                    insertion = nums.Items[index].Start;
+                    break;
+                }
+                string pair = " " + repair.Key.ToString(CultureInfo.InvariantCulture) + " " + owner + " ";
+                expected = PdfSyntax.Bytes.GetString(nums.Buffer, nums.Start, insertion - nums.Start) + pair +
+                    PdfSyntax.Bytes.GetString(nums.Buffer, insertion, nums.End - insertion);
+            }
+            string revised = ReplaceRange(leaf, nums, expected);
+            changes[repair.Leaf.Number] = repair.DirectRoot ? ReplaceRange(nodeDictionary, leaf, revised) : revised;
+            if (widget) AllowWidgetKeys(repair.Leaf, repair.DirectRoot ? "ParentTree" : "Nums");
+            foreach (var change in repair.Limits)
+            {
+                var node = PendingDictionary(change.Node, draft.Resolve(change.Node));
+                var limits = node.Get("Limits");
+                string range = "[" + change.Minimum.ToString(CultureInfo.InvariantCulture) + " " +
+                    change.Maximum.ToString(CultureInfo.InvariantCulture) + "]";
+                changes[change.Node.Number] = ReplaceRange(node, limits, range);
+                if (widget) AllowWidgetKeys(change.Node, "Limits");
+                expectations[change.Node.Number + ":Limits"] = copy =>
+                {
+                    if (RawValue(copy, copy.Resolve(change.Node), "Limits") != range)
+                        throw new InvalidDataException("ParentTree limits changed during reopening.");
+                };
+            }
+            if (repair.SetAnnotationKey)
+            {
+                Patch(repair.Annotation, draft.Resolve(repair.Annotation), "StructParent", repair.Key.ToString(CultureInfo.InvariantCulture));
+                if (widget) AllowWidgetKeys(repair.Annotation, "StructParent");
+            }
+            if (repair.NextKey.HasValue)
+            {
+                var root = draft.StructureRootReference;
+                string nextKey = repair.NextKey.Value.ToString(CultureInfo.InvariantCulture);
+                Patch(root, draft.Resolve(root), "ParentTreeNextKey", nextKey);
+                if (widget) AllowWidgetKeys(root, "ParentTreeNextKey");
+                expectations[root.Number + ":ParentTreeNextKey"] = copy =>
+                {
+                    if (RawValue(copy, copy.Resolve(root), "ParentTreeNextKey") != nextKey)
+                        throw new InvalidDataException("The next ParentTree key changed during reopening.");
+                };
+            }
+            expectations[repair.Leaf.Number + ":Nums"] = copy =>
+            {
+                var saved = copy.Resolve(repair.Leaf);
+                if (RawValue(copy, repair.DirectRoot ? saved.Get("ParentTree") : saved, "Nums") != expected)
+                    throw new InvalidDataException("The new annotation owner or an unrelated ParentTree entry changed during reopening.");
+            };
+            expectations["annotation-owner:" + repair.Annotation.Number] = copy =>
+            {
+                var saved = copy.CheckAnnotationRepair(repair.Page, repair.Annotation, tag);
+                if (saved.ParentKey != repair.Key || saved.ObjectOwner.OwnerStatus != "matched" || saved.ObjectOwner.MappedOwner != owner)
+                    throw new InvalidDataException("The restored annotation owner could not be verified after reopening.");
+            };
+        }
+
+        private void RestoreDirectOwnerSlot(ClassicPdf.ParentTreeEntry location, int mcid, PdfValue owner)
+        {
             var leaf = source.Resolve(location.Leaf);
             var dictionary = PendingDictionary(location.Leaf, leaf);
-            var entries = dictionary.Get("Nums").Items.Select(source.Raw).ToArray();
-            var owners = dictionary.Get("Nums").Items[location.OwnersIndex].Items;
-            if (owners[mcid].Kind != "null") throw new InvalidDataException("The draft already restores this ParentTree owner.");
-            var references = owners.Select(source.Raw).ToArray();
-            references[mcid] = DocumentAnalysis.ObjectLabel(tag.Reference);
-            entries[location.OwnersIndex] = "[" + string.Join(" ", references) + "]";
-            string expected = "[" + string.Join(" ", entries) + "]";
-            Patch(location.Leaf, leaf, "Nums", expected);
-            repairedMcids[tag.Reference.Number] = mcid;
+            var nums = dictionary.Get("Nums");
+            PdfValue owners = null;
+            for (int index = 0; index < nums.Items.Count; index += 2)
+                if (nums.Items[index].Integer() == location.Key) { owners = nums.Items[index + 1]; break; }
+            if (owners == null || owners.Items == null || mcid >= owners.Items.Count)
+                throw new InvalidDataException("The expected ParentTree owner slot could not be found in the draft.");
+            string expected = ReplaceRange(nums, owners, RestoreNullSlot(owners, mcid, owner));
+            changes[location.Leaf.Number] = ReplaceRange(dictionary, nums, expected);
             expectations[location.Leaf.Number + ":Nums"] = copy =>
             {
                 if (RawValue(copy, copy.Resolve(location.Leaf), "Nums") != expected)
                     throw new InvalidDataException("The restored owner or an unrelated ParentTree entry changed during reopening.");
             };
+        }
+
+        private static string RestoreNullSlot(PdfValue array, int mcid, PdfValue owner)
+        {
+            var slot = array.Items[mcid];
+            if (slot.Kind != "null") throw new InvalidDataException("The draft already restores this ParentTree owner.");
+            return ReplaceRange(array, slot, DocumentAnalysis.ObjectLabel(owner));
+        }
+
+        private static string ReplaceRange(PdfValue container, PdfValue value, string replacement)
+        {
+            return PdfSyntax.Bytes.GetString(container.Buffer, container.Start, value.Start - container.Start) + replacement +
+                PdfSyntax.Bytes.GetString(container.Buffer, value.End, container.End - value.End);
         }
 
         private PdfValue FindTable(PdfTag tag, bool allowRowGroup)
@@ -355,6 +646,49 @@ namespace Pagivault.Windows
             foreach (var reference in modifiedGrids.Values) TableGrid.Read(pdf, reference);
         }
 
+        internal void SetAnnotationTabOrder(int page, string mode)
+        {
+            var draft = Preview();
+            var report = draft.InspectAnnotationTabOrder(page, mode);
+            if (!report.AllowedModes.Contains(mode)) throw new InvalidDataException("Choose a tab order supported by this PDF version.");
+            if (!report.OrderKnown) throw new InvalidDataException("The selected tab order could not be established for this page. Inspect its annotation order before editing.");
+            var reference = draft.Pages[page];
+            Patch(reference, draft.Resolve(reference), "Tabs", "/" + mode);
+            tabOrderPages.Add(reference.Number);
+            expectations[reference.Number + ":Tabs"] = copy =>
+            {
+                var saved = copy.InspectAnnotationTabOrder(page);
+                if (saved.Mode != mode || !saved.OrderKnown || !ClassicPdf.Same(reference, copy.Pages[page]))
+                    throw new InvalidDataException("The page tab order could not be verified after reopening.");
+            };
+        }
+
+        internal void MoveAnnotationTabOrder(int page, PdfValue annotation, PdfValue sibling, bool after)
+        {
+            var draft = Preview();
+            var report = draft.InspectAnnotationTabOrder(page);
+            if (!report.OrderKnown || (report.Mode != "A" && report.Mode != "W"))
+                throw new InvalidDataException("Choose a page with a verified annotation-array or widgets-first order.");
+            var rows = report.AnnotationArray.ToList();
+            var from = rows.SingleOrDefault(row => ClassicPdf.Same(row.Reference, annotation));
+            var anchor = rows.SingleOrDefault(row => ClassicPdf.Same(row.Reference, sibling));
+            if (from == null || anchor == null || from == anchor || from.SupportingPopup || anchor.SupportingPopup ||
+                (report.Mode == "W" && (from.Subtype == "Widget") != (anchor.Subtype == "Widget")))
+                throw new InvalidDataException("Choose two different independent annotations in the same tab-order group.");
+            rows.Remove(from);
+            rows.Insert(rows.IndexOf(anchor) + (after ? 1 : 0), from);
+            var reference = draft.Pages[page];
+            string sequence = "[" + string.Join(" ", rows.Select(row => row.Object)) + "]";
+            Patch(reference, draft.Resolve(reference), "Annots", sequence);
+            tabOrderPages.Add(reference.Number);
+            expectations[reference.Number + ":Annots"] = copy =>
+            {
+                var saved = copy.InspectAnnotationTabOrder(page);
+                if (!saved.MembershipComplete || !saved.AnnotationArray.Select(row => row.Object).SequenceEqual(rows.Select(row => row.Object)))
+                    throw new InvalidDataException("The annotation array order could not be verified after reopening.");
+            };
+        }
+
         private void Set(PdfValue reference, PdfValue dictionary, string key, string value)
         {
             if (value.Length > 4096 || value.Contains("\0")) throw new InvalidDataException("Text is invalid or too long.");
@@ -371,9 +705,8 @@ namespace Pagivault.Windows
 
         internal void Move(PdfTag tag, int step)
         {
-            var parent = ResolveTag(PendingDictionary(tag.Reference, tag.Dictionary).Get("P"));
-            if (parent == null || !new[] { "Document", "Part", "Sect", "Div" }.Contains(parent.Role) || (step != 1 && step != -1))
-                throw new InvalidDataException("Select a tag with a supported structure parent.");
+            if (step != 1 && step != -1) throw new InvalidDataException("Choose an earlier or later position.");
+            var parent = ReorderParent(tag);
             var items = SiblingOrder(parent);
             int index = items.FindIndex(item => ClassicPdf.Same(item, tag.Reference));
             int other = index + step;
@@ -383,6 +716,34 @@ namespace Pagivault.Windows
             items[other] = items[index];
             items[index] = previous;
             SetSiblingOrder(parent, items);
+        }
+
+        internal void MoveRelative(PdfTag tag, PdfValue target, bool after)
+        {
+            var parent = ReorderParent(tag);
+            var items = SiblingOrder(parent);
+            int from = items.FindIndex(item => ClassicPdf.Same(item, tag.Reference));
+            int anchor = items.FindIndex(item => ClassicPdf.Same(item, target));
+            if (from < 0 || anchor < 0 || from == anchor)
+                throw new InvalidDataException("Choose a different tag in the same supported parent.");
+            int insertion = anchor + (after ? 1 : 0) - (anchor > from ? 1 : 0);
+            if (insertion == from) throw new InvalidDataException("The tag is already in the requested position.");
+            items.RemoveAt(from);
+            items.Insert(insertion, tag.Reference);
+            SetSiblingOrder(parent, items);
+        }
+
+        internal static bool CanReorderChildren(string role)
+        {
+            return role == "Document" || role == "Part" || role == "Sect" || role == "Div";
+        }
+
+        private PdfTag ReorderParent(PdfTag tag)
+        {
+            var parent = ResolveTag(PendingDictionary(tag.Reference, tag.Dictionary).Get("P"));
+            if (parent == null || !CanReorderChildren(parent.Role))
+                throw new InvalidDataException("Select a tag with a supported structure parent.");
+            return parent;
         }
 
         internal void ReparentLeaf(PdfTag tag, PdfValue target)

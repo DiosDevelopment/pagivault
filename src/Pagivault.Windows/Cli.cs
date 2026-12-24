@@ -15,10 +15,10 @@ namespace Pagivault.Windows
         internal static bool Handles(string command)
         {
             return new[] { "inspect", "structure", "validate", "batch", "diff", "privacy", "diagnose", "repair-eof", "suggest", "export", "mark",
-                "text-areas", "replace-text", "ocr-text", "replace-ocr-text", "make-ocr-copy", "objects", "object",
-                "compare-findings", "set-heading-level", "set-header-scope", "table-grid", "set-cell-span", "parent-tree", "repair-parent-owner",
-                "reparent-tag", "wrap-tag", "unwrap-tag", "set-cell-headers", "set-heading-levels", "orphan-tags",
-                "find-tag-type", "validate-profile", "semantic-preview", "export-semantic-html", "export-table", "--help" }.Contains(command);
+                "text-areas", "replace-text", "ocr-text", "replace-ocr-text", "make-ocr-copy", "searchable-ocr", "auto-tag-preview", "auto-tag", "objects", "object",
+                "compare-findings", "set-heading-level", "set-header-scope", "table-grid", "set-cell-span", "parent-tree", "form-owners", "annotation-owners", "marked-content", "repair-parent-owner", "repair-form-owner", "repair-annotation-owner",
+                "move-tag", "reparent-tag", "wrap-tag", "unwrap-tag", "set-cell-headers", "set-heading-levels", "orphan-tags", "associate-link-annotation", "move-link-annotation",
+                "set-link-alt", "set-link-description", "annotation-order", "set-tab-order", "move-annotation-tab", "form-accessibility", "repair-widget-association", "find-tag-type", "validate-profile", "semantic-preview", "export-semantic-html", "export-table", "--help" }.Contains(command);
         }
 
         internal static string Json(object value)
@@ -38,9 +38,23 @@ namespace Pagivault.Windows
             Console.WriteLine("       Pagivault-Cli table-grid <file.pdf> <table-number> [generation]");
             Console.WriteLine("       Pagivault-Cli export-table <file.pdf> <new.csv|new.xlsx> <table-number> [generation]");
             Console.WriteLine("       Pagivault-Cli parent-tree <file.pdf> <page>");
+            Console.WriteLine("       Pagivault-Cli form-owners <file.pdf> <page>");
+            Console.WriteLine("       Pagivault-Cli annotation-owners <file.pdf> <page>");
+            Console.WriteLine("       Pagivault-Cli form-accessibility <file.pdf>");
+            Console.WriteLine("       Pagivault-Cli repair-widget-association <file.pdf> <new.pdf> <form-tag[:generation]> <widget[:generation]>");
+            Console.WriteLine("       Pagivault-Cli annotation-order <file.pdf> <page> [S|R|C|A|W]");
+            Console.WriteLine("       Pagivault-Cli set-tab-order <file.pdf> <new.pdf> <page> S|R|C|A|W");
+            Console.WriteLine("       Pagivault-Cli move-annotation-tab <file.pdf> <new.pdf> <page> <annotation[:generation]> before|after <sibling[:generation]>");
+            Console.WriteLine("       Pagivault-Cli marked-content <file.pdf> <page>");
             Console.WriteLine("       Pagivault-Cli orphan-tags <file.pdf>");
             Console.WriteLine("       Pagivault-Cli find-tag-type <file.pdf> <type-or-role>");
             Console.WriteLine("       Pagivault-Cli repair-parent-owner <file.pdf> <new.pdf> <tag-number> [generation]");
+            Console.WriteLine("       Pagivault-Cli repair-form-owner <file.pdf> <new.pdf> <tag[:generation]> [<form[:generation]> <mcid>]");
+            Console.WriteLine("       Pagivault-Cli repair-annotation-owner <file.pdf> <new.pdf> <tag[:generation]> [<annotation[:generation]>]");
+            Console.WriteLine("       Pagivault-Cli associate-link-annotation|move-link-annotation <file.pdf> <new.pdf> <link-tag[:generation]> <annotation[:generation]>");
+            Console.WriteLine("       Pagivault-Cli set-link-alt <file.pdf> <new.pdf> <link-tag[:generation]> <text>");
+            Console.WriteLine("       Pagivault-Cli set-link-description <file.pdf> <new.pdf> <link-tag[:generation]> <annotation[:generation]> <text>");
+            Console.WriteLine("       Pagivault-Cli move-tag <file.pdf> <new.pdf> <tag-number> before|after <sibling-number> [tag-generation] [sibling-generation]");
             Console.WriteLine("       Pagivault-Cli reparent-tag <file.pdf> <new.pdf> <tag-number> <parent-number> [tag-generation] [parent-generation]");
             Console.WriteLine("       Pagivault-Cli wrap-tag <file.pdf> <new.pdf> <tag-number> Sect|Div [generation]");
             Console.WriteLine("       Pagivault-Cli unwrap-tag <file.pdf> <new.pdf> <container-number> [generation]");
@@ -64,6 +78,9 @@ namespace Pagivault.Windows
             Console.WriteLine("       Pagivault-Cli ocr-text <file.pdf> <page>");
             Console.WriteLine("       Pagivault-Cli replace-ocr-text <file.pdf> <new.pdf> <page> <ocr-line-id> \"replacement\"");
             Console.WriteLine("       Pagivault-Cli make-ocr-copy <file.pdf> <new.pdf>");
+            Console.WriteLine("       Pagivault-Cli auto-tag-preview <file.pdf>");
+            Console.WriteLine("       Pagivault-Cli auto-tag <file.pdf> <new.pdf> <approval-from-preview>");
+            Console.WriteLine("       Pagivault-Cli searchable-ocr <file.pdf> <new.pdf> [--page N]");
             Console.WriteLine("       Pagivault-Cli replace-text <file.pdf> <new.pdf> <page> <area-id> \"replacement\"");
             Console.WriteLine("Exit 0: checks complete, no review findings or differences in scope");
             Console.WriteLine("Exit 1: review findings or differences | 2: usage, I/O or document error");
@@ -97,6 +114,61 @@ namespace Pagivault.Windows
                         var parentTreePage = new WorkerRequest { Page = ReadPage(args[2]) };
                         Console.WriteLine(WorkerWire.Text(await WorkerWire.Data("parent-tree", parentTreePage, ReadBytes(args[1]), cancellation)));
                         return 0;
+                    case "form-owners":
+                        if (args.Length != 3) break;
+                        var formOwners = await WorkerWire.Request<FormOwnerReport>("form-owners",
+                            new WorkerRequest { Page = ReadPage(args[2]) }, ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(formOwners));
+                        return formOwners.Complete && formOwners.Forms.All(form => (form.KeyStatus == "owner-array" || form.KeyStatus == "object-owner") &&
+                            form.Associations.All(item => item.OwnerStatus == "matched" && (item.ContentStatus == "sequence-present" || item.ContentStatus == "form-invoked"))) ? 0 : 1;
+                    case "annotation-owners":
+                        if (args.Length != 3) break;
+                        var annotationOwners = await WorkerWire.Request<AnnotationOwnerReport>("annotation-owners",
+                            new WorkerRequest { Page = ReadPage(args[2]) }, ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(annotationOwners));
+                        return annotationOwners.Review ? 1 : 0;
+                    case "form-accessibility":
+                        if (args.Length != 2) break;
+                        var formReport = await WorkerWire.Request<FormAccessibilityReport>("form-accessibility", null, ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(formReport));
+                        return formReport.Review ? 1 : 0;
+                    case "repair-widget-association":
+                        if (args.Length != 5 || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var widgetTag = ClassicPdf.ParseReferences(args[3], 1).Single();
+                        var widgetRef = ClassicPdf.ParseReferences(args[4], 1).Single();
+                        await SaveStructureEdit(args[1], args[2], new WorkerEdit { Kind = args[0], Number = widgetTag.Number,
+                            Generation = widgetTag.Generation, TargetNumber = widgetRef.Number, TargetGeneration = widgetRef.Generation }, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", tag = DocumentAnalysis.ObjectLabel(widgetTag), widget = DocumentAnalysis.ObjectLabel(widgetRef) }));
+                        return 0;
+                    case "annotation-order":
+                        if (args.Length < 3 || args.Length > 4) break;
+                        var order = await WorkerWire.Request<AnnotationTabOrderReport>("annotation-order",
+                            new WorkerRequest { Page = ReadPage(args[2]), Format = args.Length == 4 ? args[3].ToUpperInvariant() : null },
+                            ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(order));
+                        return order.OrderKnown ? 0 : 1;
+                    case "set-tab-order":
+                        if (args.Length != 5 || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var tabOrderEdit = new WorkerEdit { Kind = "set-tab-order", Page = ReadPage(args[3]), Value = args[4].ToUpperInvariant() };
+                        await SaveStructureEdit(args[1], args[2], tabOrderEdit, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", page = tabOrderEdit.Page + 1, mode = tabOrderEdit.Value }));
+                        return 0;
+                    case "move-annotation-tab":
+                        if (args.Length != 7 || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var tabAnnotation = ClassicPdf.ParseReferences(args[4], 1).Single();
+                        var tabSibling = ClassicPdf.ParseReferences(args[6], 1).Single();
+                        var tabMove = new WorkerEdit { Kind = "move-annotation-tab", Page = ReadPage(args[3]), Value = args[5],
+                            Number = tabAnnotation.Number, Generation = tabAnnotation.Generation, TargetNumber = tabSibling.Number,
+                            TargetGeneration = tabSibling.Generation };
+                        await SaveStructureEdit(args[1], args[2], tabMove, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", page = tabMove.Page + 1, annotation = DocumentAnalysis.ObjectLabel(tabAnnotation) }));
+                        return 0;
+                    case "marked-content":
+                        if (args.Length != 3) break;
+                        var markedContent = await WorkerWire.Request<MarkedContentReport>("marked-content",
+                            new WorkerRequest { Page = ReadPage(args[2]) }, ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(markedContent));
+                        return markedContent.Complete && markedContent.Findings.Length == 0 ? 0 : 1;
                     case "object":
                     case "table-grid":
                         if (args.Length < 3 || args.Length > 4) break;
@@ -139,6 +211,46 @@ namespace Pagivault.Windows
                         Console.WriteLine(Json(new { status = "verified", number = span.Number, generation = span.Generation,
                             rowSpan = span.RowSpan, colSpan = span.ColSpan }));
                         return 0;
+                    case "set-link-alt":
+                    case "set-link-description":
+                        bool editAnnotation = args[0] == "set-link-description";
+                        if (args.Length != (editAnnotation ? 6 : 5) || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var descriptionTag = ClassicPdf.ParseReferences(args[3], 1).Single();
+                        var descriptionAnnotation = editAnnotation ? ClassicPdf.ParseReferences(args[4], 1).Single() : null;
+                        await SaveStructureEdit(args[1], args[2], new WorkerEdit { Kind = args[0], Number = descriptionTag.Number,
+                            Generation = descriptionTag.Generation, TargetNumber = editAnnotation ? descriptionAnnotation.Number : 0,
+                            TargetGeneration = editAnnotation ? descriptionAnnotation.Generation : 0, Value = args[args.Length - 1] }, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", field = editAnnotation ? "Contents" : "Alt" }));
+                        return 0;
+                    case "associate-link-annotation":
+                    case "move-link-annotation":
+                        if (args.Length != 5 || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var linkTag = ClassicPdf.ParseReferences(args[3], 1).Single();
+                        var linkAnnotation = ClassicPdf.ParseReferences(args[4], 1).Single();
+                        await SaveStructureEdit(args[1], args[2], new WorkerEdit { Kind = args[0], Number = linkTag.Number,
+                            Generation = linkTag.Generation, TargetNumber = linkAnnotation.Number, TargetGeneration = linkAnnotation.Generation }, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", tag = DocumentAnalysis.ObjectLabel(linkTag), annotation = DocumentAnalysis.ObjectLabel(linkAnnotation) }));
+                        return 0;
+                    case "repair-annotation-owner":
+                        if ((args.Length != 4 && args.Length != 5) ||
+                            !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var annotationTag = ClassicPdf.ParseReferences(args[3], 1).Single();
+                        var annotationTarget = args.Length == 5 ? ClassicPdf.ParseReferences(args[4], 1).Single() : null;
+                        var annotationRepair = new WorkerEdit { Kind = "repair-annotation-owner", Number = annotationTag.Number,
+                            Generation = annotationTag.Generation, TargetNumber = annotationTarget == null ? 0 : annotationTarget.Number,
+                            TargetGeneration = annotationTarget == null ? 0 : annotationTarget.Generation };
+                        await SaveStructureEdit(args[1], args[2], annotationRepair, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", number = annotationRepair.Number, generation = annotationRepair.Generation }));
+                        return 0;
+                    case "repair-form-owner":
+                        if ((args.Length != 4 && args.Length != 6) ||
+                            !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var formTag = ClassicPdf.ParseReferences(args[3], 1).Single();
+                        var formRepair = new WorkerEdit { Kind = "repair-form-owner", Number = formTag.Number, Generation = formTag.Generation };
+                        if (args.Length == 6) SetFormRepairTarget(formRepair, args[4], args[5]);
+                        await SaveStructureEdit(args[1], args[2], formRepair, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", number = formRepair.Number, generation = formRepair.Generation }));
+                        return 0;
                     case "repair-parent-owner":
                     case "unwrap-tag":
                         if (args.Length < 4 || args.Length > 5 ||
@@ -148,6 +260,16 @@ namespace Pagivault.Windows
                             Generation = args.Length == 5 ? ReadGeneration(args[4]) : 0 };
                         await SaveStructureEdit(args[1], args[2], parentOwner, cancellation);
                         Console.WriteLine(Json(new { status = "verified", number = parentOwner.Number, generation = parentOwner.Generation }));
+                        return 0;
+                    case "move-tag":
+                        if (args.Length < 6 || args.Length > 8 || (args[4] != "before" && args[4] != "after") ||
+                            !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var reordered = new WorkerEdit { Kind = "move-" + args[4], Number = ReadObjectNumber(args[3]),
+                            TargetNumber = ReadObjectNumber(args[5]), Generation = args.Length >= 7 ? ReadGeneration(args[6]) : 0,
+                            TargetGeneration = args.Length == 8 ? ReadGeneration(args[7]) : 0 };
+                        await SaveStructureEdit(args[1], args[2], reordered, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", number = reordered.Number, generation = reordered.Generation,
+                            sibling = reordered.TargetNumber, siblingGeneration = reordered.TargetGeneration, position = args[4] }));
                         return 0;
                     case "reparent-tag":
                         if (args.Length < 5 || args.Length > 7 ||
@@ -295,10 +417,29 @@ namespace Pagivault.Windows
                         await scanned.Save(args[2], cancellation);
                         Console.WriteLine(Json(new { status = "verified", file = Path.GetFileName(args[2]) }));
                         return 0;
+                    case "auto-tag-preview":
+                        if (args.Length != 2) break;
+                        var autoTagSource = await SandboxDocument.Open(ReadBytes(args[1]), cancellation);
+                        var proposal = await autoTagSource.PreviewAutoTags(cancellation);
+                        Console.WriteLine(Json(proposal));
+                        return proposal.CanApply ? 0 : 1;
+                    case "auto-tag":
+                        if (args.Length != 4) break;
+                        var autoTagInput = await SandboxDocument.Open(ReadBytes(args[1]), cancellation);
+                        await autoTagInput.SaveAutoTags(args[2], args[3], cancellation);
+                        Console.WriteLine(Json(new { status = "verified", file = Path.GetFileName(args[2]) }));
+                        return 0;
                     case "make-ocr-copy":
                         if (args.Length != 3 || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
                         var imageCopy = await SandboxDocument.Open(ReadBytes(args[1]), cancellation);
                         await imageCopy.SaveOcrCopy(args[2], cancellation);
+                        Console.WriteLine(Json(new { status = "verified", file = Path.GetFileName(args[2]) }));
+                        return 0;
+                    case "searchable-ocr":
+                        if (args.Length != 3 && (args.Length != 5 || args[3] != "--page")) break;
+                        int searchablePage = args.Length == 5 ? ReadPage(args[4]) : -1;
+                        var searchableScan = await SandboxDocument.Open(ReadBytes(args[1]), cancellation);
+                        await searchableScan.SaveSearchableScan(args[2], searchablePage, cancellation);
                         Console.WriteLine(Json(new { status = "verified", file = Path.GetFileName(args[2]) }));
                         return 0;
                     case "mark":
@@ -337,6 +478,17 @@ namespace Pagivault.Windows
             var document = await SandboxDocument.Open(ReadBytes(source), cancellation);
             await document.Apply(edit, cancellation);
             await document.Save(destination, cancellation);
+        }
+
+        internal static void SetFormRepairTarget(WorkerEdit edit, string reference, string value)
+        {
+            var form = ClassicPdf.ParseReferences(reference, 1).Single();
+            int mcid;
+            if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out mcid))
+                throw new InvalidDataException("Enter a nonnegative MCID.");
+            edit.TargetNumber = form.Number;
+            edit.TargetGeneration = form.Generation;
+            edit.Mcid = mcid;
         }
 
         private static int ReadObjectNumber(string value)

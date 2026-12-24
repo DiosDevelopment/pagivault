@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -65,9 +66,11 @@ namespace Pagivault.Windows
             rotatedDraft.Image.Dispose();
             await rotated.Save(Path.Combine(output, "scanned-crop-rotation-edited.pdf"), token);
 
-            var fallback = (byte[])source.Clone();
-            fallback[5] = (byte)'2';
-            fallback[7] = (byte)'0';
+            var scan = new ClassicPdf(source);
+            var catalog = scan.Trailer.Get("Root");
+            var fallback = scan.Incremental(new Dictionary<int, string> {
+                { catalog.Number, scan.Replace(scan.Catalog, "StructTreeRoot", DocumentAnalysis.ObjectLabel(catalog)) }
+            });
             var viewing = await SandboxDocument.Open(fallback, token);
             if (viewing.Snapshot.InspectionError == null) throw new InvalidDataException("The OCR copy source must be viewing-only.");
             var copyPath = Path.Combine(output, "ocr-editing-copy.pdf");
@@ -77,6 +80,66 @@ namespace Pagivault.Windows
                 !(await copy.RecognizeText(0, token)).Any(item => item.Text.Equals("SCANNED ENGLISH TEXT", StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException("The reconstructed PDF did not preserve the visible text for OCR editing.");
             Console.WriteLine("Scanned PDF recognized, edited, undone, saved and independently re-recognized in the isolated renderer.");
+            await VerifySearchable(output, source, Fixture(rotated: true), token);
+        }
+
+        private static async Task VerifySearchable(string output, byte[] straight, byte[] rotated, CancellationToken token)
+        {
+            foreach (var source in new[] { straight, rotated })
+            {
+                bool cropped = source == rotated;
+                var document = await SandboxDocument.Open(source, token);
+                var cancelledPath = Path.Combine(output, "searchable-cancelled.pdf");
+                try
+                {
+                    await document.SaveSearchableScan(cancelledPath, 0, new CancellationToken(true));
+                    throw new InvalidDataException("The cancelled searchable scan was accepted.");
+                }
+                catch (OperationCanceledException) { }
+                if (File.Exists(cancelledPath)) throw new InvalidDataException("The cancelled searchable PDF was published.");
+                var outputPath = Path.Combine(output, cropped ? "searchable-rotated.pdf" : "searchable-document.pdf");
+                await document.SaveSearchableScan(outputPath, cropped ? 1 : -1, token);
+                var bytes = ClassicPdf.ReadFile(outputPath);
+                if (!bytes.Take(source.Length).SequenceEqual(source))
+                    throw new InvalidDataException("Searchable OCR did not preserve the original PDF bytes.");
+                var saved = new ClassicPdf(bytes);
+                if (saved.Pages.Count != 2 || saved.PageContentBytes(0).SequenceEqual(new ClassicPdf(source).PageContentBytes(0)) != cropped)
+                    throw new InvalidDataException("Searchable OCR modified the wrong page scope.");
+                var reopened = await SandboxDocument.Open(bytes, token);
+                var search = await reopened.Text("search-text", token, "SCANNED ENGLISH TEXT", page: 1);
+                if (!search.Contains("Page 2\r\n") || search.Contains("Page 1\r\n") == cropped)
+                    throw new InvalidDataException("Find did not return exactly the pages that gained searchable text.");
+                for (int page = cropped ? 1 : 0; page < saved.Pages.Count; page++)
+                {
+                    var text = await reopened.ExportText(page, token);
+                    var rendered = await reopened.Display(page, 1, 0, token);
+                    var original = await document.Display(page, 1, 0, token);
+                    using (original.Image)
+                    using (rendered.Image)
+                    {
+                        if (text.Length != 1 || !text[0].Text.Contains("SCANNED ENGLISH TEXT") ||
+                            !text[0].Text.Contains("Second line stays intact") || rendered.TextAreas.Length != 0 ||
+                            !PdfEdits.RasterDigest(original.Image).SequenceEqual(PdfEdits.RasterDigest(rendered.Image)))
+                            throw new InvalidDataException("The OCR layer was visible, editable as native text, or unsearchable.");
+                    }
+                    string operators = PdfSyntax.Bytes.GetString(saved.PageContentBytes(page));
+                    var matrix = cropped ? "q 0 1 -1 0 312 20 cm\nBT" : "q 1 0 0 1 0 0 cm\nBT";
+                    if (!operators.Contains(matrix) || !operators.Contains(" Tf 3 Tr ") || !operators.Contains(" Tm <"))
+                        throw new InvalidDataException("The searchable layer lost its display-to-page transform or invisible text state.");
+                }
+            }
+            var accentedSource = new ClassicPdf(straight);
+            var accentedScan = new PageMarkup(accentedSource, 0);
+            int next = accentedSource.NextObjectNumber();
+            var changes = new Dictionary<int, string>();
+            const string punctuation = "\u201cCaf\u00e9\u201d \u2014 \u00a32.50";
+            var verify = accentedScan.WriteSearchable(changes, ref next, new[] {
+                new TextArea { Text = punctuation, X = .1f, Y = .2f, Width = .3f, Height = .08f } });
+            var accentedSaved = new ClassicPdf(accentedSource.Incremental(changes));
+            verify(accentedSaved);
+            if (MarkedText.ReadUntaggedPage(accentedSaved, 0) != punctuation)
+                throw new InvalidDataException("English OCR punctuation changed in the Unicode mapping.");
+            Console.WriteLine("Searchable OCR verified across a full scan and a selected rotated/cropped page with unchanged rasters.");
         }
 
         private static byte[] Fixture(bool rotated = false, bool mixed = false)

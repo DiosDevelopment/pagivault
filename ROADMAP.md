@@ -1,10 +1,10 @@
 # Pagivault roadmap
 
-Pagivault 1.2.0 ships accessibility remediation, object browsing, validation profiles, and tagged export. The themes below describe continuing work. See the [changelog](CHANGELOG.md) for shipped features.
+Pagivault 1.3.0 adds reviewed automatic tagging, searchable scans, and broader accessibility remediation. The themes below describe continuing work. See the [changelog](CHANGELOG.md) for shipped features.
 
 1. v1.1 — Accessibility Excellence
 
-   Advanced tag editing, table remediation, screen reader preview, reading order, broader standards coverage and reusable remediation templates.
+   Advanced tag editing, table remediation, accessible link review, screen reader preview, reading order, broader standards coverage and reusable remediation templates.
    Target: accessibility professionals
 2. v1.2 — Developer Workbench
 

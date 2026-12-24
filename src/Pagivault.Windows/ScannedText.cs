@@ -12,7 +12,7 @@ namespace Pagivault.Windows
 {
     internal static class ScannedText
     {
-        internal static async Task<TextArea[]> Recognize(WindowsRenderer renderer, int page)
+        internal static async Task<TextArea[]> Recognize(WindowsRenderer renderer, int page, bool searchable = false)
         {
             var language = OcrEngine.AvailableRecognizerLanguages.FirstOrDefault(item =>
                 item.LanguageTag.Equals("en", StringComparison.OrdinalIgnoreCase) ||
@@ -40,12 +40,21 @@ namespace Pagivault.Windows
                             var groups = SplitWords(line).ToArray();
                             foreach (var group in groups)
                             {
-                                if (result.Count == 320) return result.ToArray();
+                                if (result.Count == 320)
+                                {
+                                    if (searchable) throw new InvalidDataException("A page exceeds the searchable OCR line budget.");
+                                    return result.ToArray();
+                                }
                                 string text = groups.Length == 1 ? line.Text : string.Join(" ", group.Select(word => word.Text));
-                                if (string.IsNullOrWhiteSpace(text) || text.Length > 200) continue;
+                                if (string.IsNullOrWhiteSpace(text)) continue;
+                                if (text.Length > 200)
+                                {
+                                    if (searchable) throw new InvalidDataException("A line exceeds the searchable OCR text budget.");
+                                    continue;
+                                }
                                 float left = (float)group.Min(word => word.BoundingRect.Left), right = (float)group.Max(word => word.BoundingRect.Right);
                                 float top = (float)group.Min(word => word.BoundingRect.Top), bottom = (float)group.Max(word => word.BoundingRect.Bottom);
-                                float margin = Math.Max(2, (bottom - top) * 0.12f);
+                                float margin = searchable ? 0 : Math.Max(2, (bottom - top) * 0.12f);
                                 left = Math.Max(0, left - margin);
                                 top = Math.Max(0, top - margin);
                                 right = Math.Min(bitmap.Width, right + margin);
@@ -54,7 +63,7 @@ namespace Pagivault.Windows
                                 result.Add(new TextArea { Id = result.Count + 1, Text = text,
                                     X = left / bitmap.Width, Y = top / bitmap.Height,
                                     Width = (right - left) / bitmap.Width, Height = (bottom - top) / bitmap.Height,
-                                    PaperColor = PaperColor(bitmap, left, top, right, bottom) });
+                                    PaperColor = searchable ? 0 : PaperColor(bitmap, left, top, right, bottom) });
                             }
                         }
                     }

@@ -57,12 +57,69 @@ To restore a missing mapping, select the affected tag and choose **Edit → Rest
 
 ### Group or move an existing structure tag
 
+- Drag a tag above or below another tag under the same supported parent. The line marks the insertion point. For keyboard changes, select a tag and use **Edit → Move tag earlier** or **Move tag later**. Both change reading order in the structure tree while keeping the page appearance and marked-content links. Use **Undo** or **Save verified copy** as with other edits.
 - Select a standard leaf tag with a resolved page MCID. Choose **Edit → Move tag to a container…**, then enter the object number and optional generation of an existing Sect or Div on the same page. Pagivault appends the tag to that container's children.
 - Choose **Edit → Wrap tag in a new container…** and enter **Sect** or **Div** to create a container at the leaf's current position. The child keeps its object number and marked-content relationship. Save and reopen a verified copy before using a newly created container as the target of a separate move.
 - Select an existing Sect or Div and choose **Edit → Unwrap single-child container** to remove it from the logical tree and keep its child in place. Pagivault accepts a container with one marked-content leaf, no extra attributes and no outside reference. An incremental save retains the earlier PDF revision.
+
+### Inspect marked content
+
+Choose **Tools → Inspect page marked content** to find invalid or repeated marked-content IDs (MCIDs) and paint operators outside recognized marked content or artifacts. The report identifies the page or Form XObject by object number and generation, with decoded byte offsets where available. Page content streams in a `/Contents` array share one scope. Each invoked Form XObject has its own scope, and painting the same form twice does not repeat its MCID definitions. [ISO 32000-1:2008, sections 14.6 and 14.7.4](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=561)
+
+Review the findings with **Tools → Inspect page ParentTree**. The marked-content check inspects page operators and reachable ordinary Form XObjects. Inline images, unresolved resources, cyclic calls and inspection limits can leave a scope incomplete. Annotation appearances, patterns and glyph streams are outside this check. Unmarked paint findings identify operators to review. A complete inspection within this scope does not establish accessibility conformance or verify that every MCID has a valid structure owner. The CLI returns `0` for a complete check with no findings, `1` for findings or incomplete coverage, and `2` for an input or command error.
+
+### Inspect Form ParentTree ownership
+
+Choose **Tools → Inspect Form ParentTree** to review the ownership of Form XObjects reached from the current page or claimed by its structure tags. The inspector shows which Form sequences exist, which tags claim them, the claim pages, and what the ParentTree points to. A Form sequence uses the Form's `/StructParents` array and its own MCID. An entire Form referenced as a structure item uses `/StructParent` and a single owner. [ISO 32000-1:2008, sections 14.7.4.2–14.7.4.4](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=569)
+
+Content status and ownership status are shown separately. A matching owner can still claim a missing or duplicate sequence. The inspector reports shared keys, missing slots, invalid references, and claims for Forms that are not invoked on that page. It marks coverage incomplete when content or ownership cannot be established. The `form-owners` CLI returns `0` for a complete check without findings, `1` for discrepancies or incomplete coverage, and `2` for an input or command error.
+
+To restore an empty slot for a Form sequence, select the claiming tag and choose **Edit → Restore missing Form owner**. Leave the prompt blank if the tag has one supported Form claim, or enter the Form object and MCID, such as `26:0 0`. The command requires one valid sequence, one invocation outside artifacts and MCID-bearing markup, and an unshared ParentTree key. It can fill an explicit `null` slot in a direct or unshared indirect owner array referenced from an indirect number-tree leaf with a direct `/Nums` array. It scans ordinary page content, annotation appearances, and nested Form calls on every page. Incomplete coverage in those streams blocks repair. Patterns and glyph streams remain outside invocation coverage. Use Undo or Save verified copy as with other structure edits. Whole-Form and appearance-stream owner repair remain open. The original **Restore missing ParentTree owner** command applies to page MCIDs.
+
+### Inspect annotation ownership
+
+Choose **Tools → Inspect annotation ownership** to find untagged annotations and inspect their ParentTree records. Pagivault checks page membership, exact object references in OBJR claims, and marked-content references in declared normal, rollover, and down appearance streams. For a normal appearance state dictionary, it shows the stream selected by `/AS`. A claim without `/StmOwn` can be associated with an appearance when that stream belongs to one annotation. Shared streams, disconnected references, and incomplete scans require review. [ISO 32000-1:2008, sections 12.5.5 and 14.7.4](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=397)
+
+The report lists declared appearance streams and their mappings. It does not execute annotation actions or emulate interactive rendering. Popup annotations with no structure claims are shown as supporting annotations. Run `annotation-owners` for JSON with an exit code of `0` for a clear inspection, `1` for findings or incomplete coverage, and `2` for an input or command error.
+
+To reconnect an annotation that already has a single OBJR claim, select the claiming tag and choose **Edit → Restore missing annotation owner**. Leave the prompt blank for a single claim or enter the annotation object with optional generation, such as `19:0`. Pagivault fills an explicit `null` value on supported indirect leaves. It can insert a missing mapping into a verified, sorted ParentTree and update the affected branch limits. Insertion requires indirect nodes, direct `/Nums` and `/Kids` arrays, and exact `/Limits` on non-root nodes. For an annotation without `/StructParent`, the command assigns an unused key and advances `/ParentTreeNextKey` as needed. The command requires verified membership on one page and refuses existing owners, conflicting claims or appearance ownership, and unsupported number-tree layouts. Undo and Redo work within the current draft. **Save verified copy** reopens the association and checks that page rasters are unchanged. [ISO 32000-1:2008, section 7.9.7](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=99)
+
+### Associate or move a link annotation
+
+Select the standard **Link** tag that contains the intended link content. Choose **Edit → Associate link annotation** and enter the annotation object number, with an optional generation such as `19:0`. Pagivault adds an OBJR and the corresponding ParentTree entry for a supported unclaimed Link annotation. If the tagged document has no ParentTree and no existing ownership keys or content claims, Pagivault can initialize an empty tree. [ISO 32000-1:2008, section 14.8.4.4.2](https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf#page=597)
+
+For a link annotation with a verified owner, select the new Link tag and choose **Edit → Move link annotation to selected tag**. The command moves the OBJR and its ParentTree owner together. Each destination Link tag may receive one annotation. Action, destination, geometry, and original marked-content associations are preserved. Review the link label in the structure tree and use **Save verified copy** to publish the edit to a new PDF. Both commands support Undo and Redo.
+
+Choose **Edit → Edit link alternate text** to set the selected standard Link tag’s `/Alt` text. Make it specific enough to describe the destination when read on its own. [W3C WCAG technique PDF13](https://www.w3.org/WAI/WCAG22/Techniques/pdf/PDF13.html)
+
+Choose **Edit → Edit link annotation description** on a page with an annotation owned by the selected Link tag. This edits the annotation’s `/Contents` separately from the tag’s `/Alt`. If the tag owns several Link annotations on the current page, use **Tools → Inspect annotation ownership** to find the desired object number. The editor requires a verified OBJR and matching ParentTree owner. Both edits accept Unicode text, support Undo and Redo, and leave the page text and link destination intact when you use **Save verified copy**. Shared string objects are preserved when editing their use in a link. [PDF Association Tagged PDF Best Practice Guide, section 4.2.11](https://pdfa.org/wp-content/uploads/2023/07/Tagged-PDF-Best-Practice-Guide.pdf#page=42)
+
+Use `set-link-alt <file.pdf> <new.pdf> <link-tag[:generation]> <text>` and `set-link-description <file.pdf> <new.pdf> <link-tag[:generation]> <annotation[:generation]> <text>` for the same edits from the CLI.
+
+Open **Findings** to review generic labels such as “Click here,” bare addresses, unreadable labels, and identical labels associated with different recorded destinations. **Go to evidence** opens the Link tag and its page when available. Check the link’s purpose in context before editing its text. [W3C WCAG technique G91](https://www.w3.org/WAI/WCAG22/Techniques/general/G91) · [W3C WCAG technique PDF13](https://www.w3.org/WAI/WCAG22/Techniques/pdf/PDF13.html)
+
+Destination findings open the Link annotation, including annotations outside the tag tree. Pagivault checks local page and view references, named destinations, and the syntax of supported URI, remote go-to and embedded go-to targets. External availability, embedded destination content, viewer actions, and action chains need manual review. Validation runs offline and keeps recorded addresses and action payloads out of the findings text. The same rules appear in CLI `validate`, exported reports, comparisons and review profiles as `PV-LINK-TEXT` and `PV-LINK-DESTINATION`. [ISO 32000-1:2008, sections 12.3.2 and 12.6.4](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=374)
+
+### Review and change annotation tab order
+
+Choose **Tools → Inspect annotation tab order** to see the page’s declared mode, annotation array, and verified structure order. Geometry previews use the page’s rotation and document reading direction. Viewers can differ in how they group overlapping rectangles and which annotations they visit, so check the result in the viewer you expect readers to use. [ISO 32000-1:2008, section 12.5.1](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=390) · [W3C WCAG technique PDF3](https://www.w3.org/WAI/WCAG22/Techniques/pdf/PDF3.html)
+
+Choose **Edit → Change page tab order** for structure, row or column order on PDF 1.5 and later. PDF 2.0 also offers **Annotation array order** and **Widgets first**. A verified structure sequence requires a matching owner for every independent annotation. Use the existing tag move controls to arrange supported siblings in that sequence. For array order, use **Edit → Move annotation in tab order**. In widgets-first mode, move annotations within their widget or non-widget group. **Save verified copy** reopens the order and checks unchanged page appearance. Standard PDF forms are supported for these page-level changes. Protected and XFA documents remain outside the editing scope. [PDF Association Well-Tagged PDF, section 8.9.3.3](https://pdfa.org/wp-content/uploads/2024/02/Well-Tagged-PDF-WTPDF-1.0.pdf#page=43)
+
+Choose **Tools → Review annotation keyboard sequence** to step through the order with **Tab** and **Shift+Tab**. **Enter** opens the focused annotation in the Inspector. This preview keeps PDF link and widget actions inactive.
+
+The CLI commands are `annotation-order <file.pdf> <page> [S|R|C|A|W]`, `set-tab-order <file.pdf> <new.pdf> <page> S|R|C|A|W`, and `move-annotation-tab <file.pdf> <new.pdf> <page> <annotation[:generation]> before|after <sibling[:generation]>`.
+
+### Inspect and repair accessible form fields
+
+Choose **Tools → Inspect form accessibility** to compare AcroForm identifiers and export mapping names with the authored tooltip and pushbutton caption. It lists each widget’s page, description, and structure association. Separate widgets share the label of their terminal field. The report identifies missing labels, unassociated widgets, duplicate field identifiers, and incomplete form trees. Field values and actions stay out of the report. [W3C WCAG technique PDF10](https://www.w3.org/WAI/WCAG22/Techniques/pdf/PDF10.html) · [W3C WCAG technique PDF12](https://www.w3.org/WAI/WCAG22/Techniques/pdf/PDF12.html)
+
+Select a **Form** tag and choose **Edit → Repair form widget association**. Enter the widget’s object number and optional generation from the inventory. Pagivault can attach a verified unclaimed widget or reconnect the selected tag’s existing OBJR to its missing ParentTree owner. A widget with competing ownership requires review. Undo and Redo work in the draft. **Save verified copy** reopens the association and compares page appearance. Signed, certified, and XFA forms remain outside the edit scope.
+
+The CLI commands are `form-accessibility <file.pdf>` and `repair-widget-association <file.pdf> <new.pdf> <form-tag[:generation]> <widget[:generation]>`.
 - The operations require direct arrays of structure siblings and support **Undo** and **Redo**. A logical move can change reading order. Review the result before saving a verified copy.
 
-Use **View** for thumbnails, zoom, rotation and marked-text search. Search covers text recovered from supported marked content and can omit untagged text or text with unsupported font encodings. Each open document keeps its own edits and view state. **Escape** cancels active PDF processing. **File → Recent documents** controls optional path history. Recent paths are off by default.
+Use **View** for thumbnails, zoom, rotation and PDF text search. Tagged documents are searched through supported page-scoped marked content. For untagged documents, Find covers supported PDF text on the current page and up to 63 other pages. Unsupported font encodings may be omitted. Each open document keeps its own edits and view state. **Escape** cancels active PDF processing. **File → Recent documents** controls optional path history. Recent paths are off by default.
 
 Choose **View → Expand or collapse structure by category…** to open or close matching branches. Categories use resolved tag roles, including headings, tables, lists, figures, links, form fields and sections.
 
@@ -80,11 +137,19 @@ The preview requires a resolved tag tree and runs on documents up to 500 pages. 
 
 Choose **Tools → Find orphaned structure tags** to audit active indirect objects outside the resolved structure tree. The results show candidate objects and their declared parents. Unreadable objects are counted separately. A container unwrapped by an incremental edit can appear in this report as a retained active object.
 
+### Preview automatic PDF tags
+
+Open an untagged PDF and choose **Tools → Preview automatic tags**. Read the proposed structure in page order, including any notes on column order, table headers, figures and repeated margin text. Choose **Approve and Save As** to create a separate verified PDF. Open the copy to inspect and refine the generated tags through the structure tools.
+
+The proposal can use native text lines and direct image objects to suggest headings, paragraphs, lists, tables and figures. It recognizes aligned rows as possible tables and proposes their cells as data cells for you to review. Figure descriptions and text printed inside images require separate review. Repeated margin text is flagged as a possible artifact while retaining it in the proposed reading order. Review the reading order and roles against the document's purpose and verify accessibility before distribution.
+
+This workflow accepts supported untagged PDF 1.4–1.7 documents, up to 200 pages. Native text requires a supported font encoding and reliable glyph widths. Existing structure, annotations, form fields, protected files and page content with unresolved coverage can make a proposal unavailable. Every published copy must reopen with the proposed tags, matched page ownership, recoverable text and matching verification rasters.
+
 ### Edit existing page text
 
 Pagivault looks for editable text when it renders a page, including pages with no accessibility tags. On an untagged PDF with editable text, the first page's outlines turn on automatically. Use **Edit page text** or **Ctrl+E** to toggle the outlines. Blue outlines edit original PDF text and amber outlines rebuild text detected through OCR. Click an outline, type in the inline field, and press **Enter** to apply. **Esc** cancels typing or exits text mode. Use **Undo**, **Redo**, or **Save verified copy** as with other edits. **Tag replacement text (ActualText)** is the accessibility command for a selected structure tag.
 
-This workflow replaces the actual text in the PDF page's content stream using the original font. The replacement must fit the original line and use characters available in that font. Supported horizontal text can use Helvetica, Courier, simple TrueType and Type 1 fonts with compatible encodings and explicit widths, or supported embedded Identity-H fonts with two-byte Unicode maps. The editor can expose multiple independently positioned lines inside one text object. For scanned pages, outlines, or unsupported fonts and positioning, use the OCR workflow below.
+This workflow replaces the actual text in the PDF page's content stream using the original font. The replacement must fit the original line and use characters available in that font. Supported horizontal text can use the 14 standard PDF fonts, simple TrueType and Type 1 fonts with compatible encodings and explicit widths, or supported embedded Identity-H fonts with two-byte Unicode maps. The standard Times, Helvetica, and Courier families can use StandardEncoding, WinAnsi, or MacRoman. Symbol and Zapf Dingbats use their built-in character sets. The editor can expose multiple independently positioned lines inside one text object. For scanned pages, outlines, or unsupported fonts and positioning, use the OCR workflow below.
 
 ### Edit scanned or outlined English text
 
@@ -95,6 +160,12 @@ For text without an outline, choose **Edit → Replace text in area** or press *
 OCR uses the Windows English recognition component locally. Recognition depends on the scan's clarity and orientation. A missing English recognizer produces an availability message. [Microsoft OCR API reference](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr)
 
 For a PDF that opens in **Viewing only**, choose **Make OCR copy…** to save a separate image-only PDF, then edit recognized lines in that copy. Rebuilding preserves the rendered page dimensions, with page images in place of the original tags, text layer, links, and forms. The copy supports up to 100 pages and must fit the 64 MiB PDF limit.
+
+### Save a searchable scan
+
+Choose **File → Save searchable scan** for a document of up to 12 pages, or **File → Save scan with searchable current page** to add text to one page in a copy of the entire PDF. Open the saved copy and use Find or export its text. Pagivault uses local Windows English OCR and adds invisible lines over the recognized text. It keeps the original image streams and checks page pixels and text extraction before publishing the copy.
+
+This workflow supports untagged scans whose selected pages draw images directly. Pages with existing text, annotations, or unsupported drawing operations are rejected to avoid duplicate text or ambiguous placement. Signed and encrypted documents are unsupported. Save and reopen any pending edits before using this command. Review the recognized text before relying on it for search or extraction. The workflow does not create accessibility tags or certify PDF/A conformance.
 
 ### Add visible page markup
 
@@ -148,6 +219,15 @@ Use `objects` to list an index page and `object` to inspect an individual object
 .\Pagivault-Cli.exe repair-parent-owner document.pdf restored-owner.pdf 9
 .\Pagivault-Cli.exe reparent-tag document.pdf moved-tag.pdf 9 24
 .\Pagivault-Cli.exe wrap-tag document.pdf grouped-tag.pdf 9 Div
+.\Pagivault-Cli.exe move-tag document.pdf reordered.pdf 8 after 13
+.\Pagivault-Cli.exe marked-content document.pdf 1
+.\Pagivault-Cli.exe form-owners document.pdf 1
+.\Pagivault-Cli.exe annotation-owners document.pdf 1
+.\Pagivault-Cli.exe repair-annotation-owner document.pdf repaired.pdf 30:0 19:0
+.\Pagivault-Cli.exe associate-link-annotation document.pdf linked.pdf 30:0 19:0
+.\Pagivault-Cli.exe move-link-annotation linked.pdf moved.pdf 31:0 19:0
+.\Pagivault-Cli.exe repair-form-owner document.pdf repaired.pdf 30
+.\Pagivault-Cli.exe repair-form-owner document.pdf repaired.pdf 30:0 26:0 0
 .\Pagivault-Cli.exe unwrap-tag document.pdf unwrapped-tag.pdf 25
 .\Pagivault-Cli.exe structure document.pdf
 .\Pagivault-Cli.exe validate document.pdf --output findings.html
@@ -158,18 +238,24 @@ Use `objects` to list an index page and `object` to inspect an individual object
 .\Pagivault-Cli.exe diagnose document.pdf
 .\Pagivault-Cli.exe repair-eof damaged.pdf repaired.pdf
 .\Pagivault-Cli.exe suggest document.pdf
+$proposal = .\Pagivault-Cli.exe auto-tag-preview untagged.pdf | ConvertFrom-Json
+$proposal | ConvertTo-Json -Depth 12
 .\Pagivault-Cli.exe export document.pdf page.png --page 2
 .\Pagivault-Cli.exe export document.pdf editable.docx
 .\Pagivault-Cli.exe text-areas document.pdf 1
 .\Pagivault-Cli.exe replace-text document.pdf revised.pdf 1 3 "Revised text"
 .\Pagivault-Cli.exe ocr-text scanned.pdf 1
 .\Pagivault-Cli.exe replace-ocr-text scanned.pdf revised-scan.pdf 1 1 "Revised line"
+.\Pagivault-Cli.exe searchable-ocr scanned.pdf searchable-scan.pdf
+.\Pagivault-Cli.exe searchable-ocr scanned.pdf searchable-page-2.pdf --page 2
 .\Pagivault-Cli.exe make-ocr-copy original.pdf image-copy.pdf
 .\Pagivault-Cli.exe mark document.pdf reviewed.pdf --page 1 --note 12 20 "Reviewed"
 .\Pagivault-Cli.exe mark document.pdf outlined.pdf --page 1 --box 10 15 35 20
 ```
 
 Commands emit JSON by default. Common exit codes are 0 for successful completion, 1 for identified review items or scoped differences, and 2 for a command or document error. Batch processes top-level PDFs, includes per-file failures and exits 2 if any file failed. Suggestions exit 0 after analysis, including an empty suggestion list. Only compare supported document pairs. A diff can report matching structures and page rasters while the file hashes differ.
+
+After reviewing the auto-tag proposal, run `.\Pagivault-Cli.exe auto-tag untagged.pdf tagged-copy.pdf $proposal.Approval` if `CanApply` is true. A preview that cannot be applied returns exit code 1 and includes review notes.
 
 `compare-findings` exits 1 when the current PDF introduces a **Review** finding. Manual-only changes exit 0. Keep matched inputs under version control or another known revision history for stable object and page identities.
 

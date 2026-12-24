@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,7 +25,7 @@ namespace Pagivault.Windows
         }
 
         private readonly TreeView tree = new TreeView { Dock = DockStyle.Fill, HideSelection = false, BorderStyle = BorderStyle.None,
-            ShowLines = false, FullRowSelect = true, DrawMode = TreeViewDrawMode.OwnerDrawAll, ItemHeight = 27 };
+            ShowLines = false, FullRowSelect = true, AllowDrop = true, DrawMode = TreeViewDrawMode.OwnerDrawAll, ItemHeight = 27 };
         private readonly WorkspaceCanvas viewport = new WorkspaceCanvas { Dock = DockStyle.Fill, AutoScroll = true };
         private readonly PageView pageView = new PageView { Location = new Point(16, 16) };
         private readonly TextBox details = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true,
@@ -71,6 +72,9 @@ namespace Pagivault.Windows
         private DocumentTab activeTab;
         private bool changingTab;
         private bool choosingTag;
+        private TreeNode draggedTag, dropTag;
+        private bool dropAfter;
+        private int lastDragScroll;
         private SandboxDocument document;
         private string sourcePath;
         private TagSnapshot selected;
@@ -106,6 +110,14 @@ namespace Pagivault.Windows
             var outer = new SplitContainer { Dock = DockStyle.Fill, Size = ClientSize, FixedPanel = FixedPanel.Panel1, SplitterWidth = 4 };
             tree.AccessibleName = "PDF logical structure";
             tree.DrawNode += DrawTreeNode;
+            tree.ItemDrag += BeginTagDrag;
+            tree.DragEnter += UpdateTagDrag;
+            tree.DragOver += UpdateTagDrag;
+            tree.DragLeave += delegate { SetTagDrop(null, false); };
+            tree.DragDrop += async delegate(object sender, DragEventArgs e)
+            {
+                await DropTagAt(tree.PointToClient(new Point(e.X, e.Y)));
+            };
             tree.NodeMouseClick += delegate(object sender, TreeNodeMouseClickEventArgs e)
             {
                 if (e.Button == MouseButtons.Right) tree.SelectedNode = e.Node;
@@ -235,7 +247,7 @@ namespace Pagivault.Windows
             Add(viewerTools, "Fit page", () => FitPage(false));
             Add(viewerTools, "Fit width", () => FitPage(true));
             Add(viewerTools, "Rotate", () => Navigate(page, zoom, (rotation + 90) % 360));
-            findButton = Add(viewerTools, "Find", Search, "Find in tagged text (Ctrl+F)");
+            findButton = Add(viewerTools, "Find", Search, "Find in PDF text (Ctrl+F)");
             findButton.Alignment = ToolStripItemAlignment.Right;
             Add(viewerTools, "Pages", ShowThumbnails, "Page thumbnails").Alignment = ToolStripItemAlignment.Right;
             tools.Items.Add(cancel);
@@ -329,6 +341,8 @@ namespace Pagivault.Windows
             AddMenu(file, "Export semantic &HTML…", ExportSemanticHtml);
             AddMenu(file, "&Export as…", ExportDocument);
             AddMenu(file, "Make an &OCR editing copy…", MakeOcrCopy);
+            AddMenu(file, "Save searchable &scan…", () => SaveSearchableScan(false));
+            AddMenu(file, "Save scan with searchable current &page…", () => SaveSearchableScan(true));
             AddMenu(file, "&Close document", CloseTab, Keys.Control | Keys.W);
             menu.Items.Add(file);
             var edits = editMenu = new ToolStripMenuItem("&Edit");
@@ -343,6 +357,15 @@ namespace Pagivault.Windows
             AddMenu(edits, "Change table cell &span…", EditCellSpan);
             AddMenu(edits, "Assign table &headers…", EditCellHeaders);
             AddMenu(edits, "Restore missing ParentTree &owner", RepairParentOwner);
+            AddMenu(edits, "Restore missing Form owner…", RepairFormOwner);
+            AddMenu(edits, "Restore missing annotation owner…", RepairAnnotationOwner);
+            AddMenu(edits, "Repair form widget association…", RepairWidgetAssociation);
+            AddMenu(edits, "Associate link annotation…", () => BindLinkAnnotation(false));
+            AddMenu(edits, "Move link annotation to selected tag…", () => BindLinkAnnotation(true));
+            AddMenu(edits, "Edit link alternate text…", EditLinkAlternateText);
+            AddMenu(edits, "Edit link annotation description…", EditLinkAnnotationDescription);
+            AddMenu(edits, "Change page tab order…", EditAnnotationTabOrder);
+            AddMenu(edits, "Move annotation in tab order…", MoveAnnotationTabOrder);
             AddMenu(edits, "Move tag to a &container…", ReparentStructureLeaf);
             AddMenu(edits, "Wrap tag in a new container…", WrapStructureLeaf);
             AddMenu(edits, "Unwrap single-child container", UnwrapStructureContainer);
@@ -359,7 +382,7 @@ namespace Pagivault.Windows
             menu.Items.Add(edits);
             var view = new ToolStripMenuItem("&View");
             AddMenu(view, "&Go to page", GoToPage, Keys.Control | Keys.G);
-            AddMenu(view, "Find in tagged &text", Search, Keys.Control | Keys.F);
+            AddMenu(view, "Find in PDF &text", Search, Keys.Control | Keys.F);
             AddMenu(view, "Page thum&bnails", ShowThumbnails);
             AddMenu(view, "Expand or collapse &structure by category…", ChooseStructureCategory);
             AddMenu(view, "Find tag &type…", FindStructureTagType);
@@ -380,11 +403,18 @@ namespace Pagivault.Windows
             AddMenu(assist, "Inspect table &grid", InspectTableGrid);
             AddMenu(assist, "Export tagged table…", ExportTaggedTable);
             AddMenu(assist, "Inspect page &ParentTree", InspectPageParentTree);
+            AddMenu(assist, "Inspect &Form ParentTree", InspectFormParents);
+            AddMenu(assist, "Inspect &annotation ownership", InspectAnnotationParents);
+            AddMenu(assist, "Inspect annotation tab order", InspectAnnotationTabOrder);
+            AddMenu(assist, "Inspect form accessibility", InspectFormAccessibility);
+            AddMenu(assist, "Review annotation keyboard sequence…", ReviewAnnotationKeyboardOrder);
+            AddMenu(assist, "Inspect page &marked content", InspectMarkedContent);
             AddMenu(assist, "Find orphaned structure tags", InspectOrphanTags);
             AddMenu(assist, "&Compare accessibility findings…", PickFindingsBaseline);
             AddMenu(assist, "Run accessibility &review profile…", PickReviewProfile);
             AddMenu(assist, "Privacy &inspection", ShowPrivacy);
             AddMenu(assist, "Local &suggestions", ShowSuggestions);
+            AddMenu(assist, "Preview &automatic tags\u2026", PreviewAutoTags);
             AddMenu(assist, "Restore missing &EOF marker", RepairEof);
             menu.Items.Add(assist);
             var context = new ContextMenuStrip();
@@ -394,6 +424,12 @@ namespace Pagivault.Windows
             AddMenu(context.Items, "Change table cell span…", EditCellSpan);
             AddMenu(context.Items, "Assign table headers…", EditCellHeaders);
             AddMenu(context.Items, "Restore missing ParentTree owner", RepairParentOwner);
+            AddMenu(context.Items, "Restore missing Form owner…", RepairFormOwner);
+            AddMenu(context.Items, "Restore missing annotation owner…", RepairAnnotationOwner);
+            AddMenu(context.Items, "Associate link annotation…", () => BindLinkAnnotation(false));
+            AddMenu(context.Items, "Move link annotation to selected tag…", () => BindLinkAnnotation(true));
+            AddMenu(context.Items, "Edit link alternate text…", EditLinkAlternateText);
+            AddMenu(context.Items, "Edit link annotation description…", EditLinkAnnotationDescription);
             AddMenu(context.Items, "Move tag to a container…", ReparentStructureLeaf);
             AddMenu(context.Items, "Wrap tag in a new container…", WrapStructureLeaf);
             AddMenu(context.Items, "Unwrap single-child container", UnwrapStructureContainer);
@@ -578,7 +614,7 @@ namespace Pagivault.Windows
 
         private void DrawTreeNode(object sender, DrawTreeNodeEventArgs e)
         {
-            if (palette == null || palette.HighContrast) { e.DrawDefault = true; return; }
+            if (palette == null || (palette.HighContrast && e.Node != dropTag)) { e.DrawDefault = true; return; }
             bool active = e.Node == tree.SelectedNode;
             var bounds = new Rectangle(0, e.Bounds.Y, tree.ClientSize.Width, e.Bounds.Height);
             using (var brush = new SolidBrush(active ? palette.Selection : palette.Pane))
@@ -609,6 +645,85 @@ namespace Pagivault.Windows
             if (rect.Width > objectWidth + 20)
                 TextRenderer.DrawText(e.Graphics, objectName, tree.Font, rect, palette.Muted,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.Right);
+            if (e.Node == dropTag && left < bounds.Right - 3)
+                using (var pen = new Pen(active && palette.HighContrast ? palette.OnAccent : palette.Accent, 2))
+                {
+                    int y = dropAfter ? bounds.Bottom - 2 : bounds.Top + 1;
+                    e.Graphics.DrawLine(pen, left, y, bounds.Right - 3, y);
+                }
+        }
+
+        private void BeginTagDrag(object sender, ItemDragEventArgs e)
+        {
+            var node = e.Item as TreeNode;
+            var parent = node == null || node.Parent == null ? null : node.Parent.Tag as TagSnapshot;
+            if (e.Button != MouseButtons.Left || !CanInspect || busy || parent == null ||
+                !PdfEdits.CanReorderChildren(parent.Role) || node.Parent.Nodes.Count < 2) return;
+            draggedTag = node;
+            lastDragScroll = Environment.TickCount;
+            try { tree.DoDragDrop("Pagivault logical structure", DragDropEffects.Move); }
+            finally
+            {
+                draggedTag = null;
+                SetTagDrop(null, false);
+            }
+        }
+
+        private void UpdateTagDrag(object sender, DragEventArgs e)
+        {
+            var point = tree.PointToClient(new Point(e.X, e.Y));
+            if (draggedTag != null && tree.ClientRectangle.Contains(point) &&
+                unchecked((uint)(Environment.TickCount - lastDragScroll)) >= 140 && tree.TopNode != null)
+            {
+                var top = tree.TopNode;
+                var next = point.Y < tree.ItemHeight ? top.PrevVisibleNode :
+                    point.Y >= tree.ClientSize.Height - tree.ItemHeight ? top.NextVisibleNode : null;
+                if (next != null) { tree.TopNode = next; lastDragScroll = Environment.TickCount; }
+            }
+            bool after;
+            var target = TagDropTarget(point, out after);
+            SetTagDrop(target, after);
+            e.Effect = target == null ? DragDropEffects.None : DragDropEffects.Move;
+        }
+
+        private TreeNode TagDropTarget(Point point, out bool after)
+        {
+            after = false;
+            if (draggedTag == null || draggedTag.TreeView != tree || busy || !tree.ClientRectangle.Contains(point)) return null;
+            for (var node = tree.TopNode; node != null && node.Bounds.Top <= point.Y; node = node.NextVisibleNode)
+            {
+                var bounds = node.Bounds;
+                if (bounds.Height <= 0) return null;
+                if (point.Y >= bounds.Bottom) continue;
+                if (node == draggedTag || node.Parent == null || node.Parent != draggedTag.Parent) return null;
+                after = point.Y - bounds.Top >= bounds.Height / 2;
+                if (after ? node.NextNode == draggedTag : node.PrevNode == draggedTag) return null;
+                return node;
+            }
+            return null;
+        }
+
+        private void SetTagDrop(TreeNode node, bool after)
+        {
+            if (dropTag == node && dropAfter == after) return;
+            dropTag = node;
+            dropAfter = after;
+            tree.Invalidate();
+        }
+
+        private Task DropTagAt(Point point)
+        {
+            bool after;
+            var targetNode = TagDropTarget(point, out after);
+            SetTagDrop(null, false);
+            if (targetNode == null) return Task.FromResult(0);
+            var source = (TagSnapshot)draggedTag.Tag;
+            var target = (TagSnapshot)targetNode.Tag;
+            choosingTag = true;
+            try { tree.SelectedNode = draggedTag; }
+            finally { choosingTag = false; }
+            return ApplyEdit(new WorkerEdit { Kind = after ? "move-after" : "move-before", Number = source.Number,
+                Generation = source.Generation, TargetNumber = target.Number, TargetGeneration = target.Generation });
         }
 
         private void LayoutCanvas()
@@ -1452,6 +1567,7 @@ namespace Pagivault.Windows
                 "MCID  " + (selected.Mcid >= 0 ? selected.Mcid.ToString() : "Unresolved") + Environment.NewLine +
                 "Overlay  " + (pageView.Highlight.HasValue ? "Marked rectangle" : "Unsupported geometry") +
                 (selected.Role == "Figure" ? Environment.NewLine + "Figure description  " + (selected.Alt ?? "Missing") : "") +
+                (selected.Role == "Link" && selected.Alt != null ? Environment.NewLine + "Link alternate text  " + selected.Alt : "") +
                 (selected.ActualText == null ? "" : Environment.NewLine + "Replacement text  " + selected.ActualText) +
                 Environment.NewLine + selected.TableDetails + Environment.NewLine + Environment.NewLine +
                 "Object dictionary" + Environment.NewLine + selected.Dictionary);
@@ -1808,6 +1924,102 @@ namespace Pagivault.Windows
             }
         }
 
+        private async Task SaveSearchableScan(bool currentPageOnly)
+        {
+            if (document == null || busy) return;
+            if (!CanInspect || document.Count > 0)
+            {
+                status.Text = !CanInspect ? "Open a supported scan to add searchable text." :
+                    "Save and reopen your draft before adding searchable OCR.";
+                return;
+            }
+            int requested = currentPageOnly ? page : -1;
+            string suffix = currentPageOnly ? "-searchable-page-" + (page + 1) : "-searchable";
+            using (var destination = new SaveFileDialog
+            {
+                Title = "Save searchable scan as a new PDF",
+                Filter = "PDF documents (*.pdf)|*.pdf", DefaultExt = "pdf", OverwritePrompt = false,
+                FileName = Path.GetFileNameWithoutExtension(sourcePath) + suffix + ".pdf"
+            })
+            {
+                if (destination.ShowDialog(this) != DialogResult.OK) return;
+                await Perform("Recognizing and verifying scan text…", async delegate
+                {
+                    await document.SaveSearchableScan(destination.FileName, requested, Token);
+                    status.Text = "Searchable PDF saved. Review recognized text after opening the copy.";
+                });
+            }
+        }
+
+        private async Task PreviewAutoTags()
+        {
+            if (!CanInspect || busy) return;
+            var source = document;
+            var filename = Path.GetFileNameWithoutExtension(sourcePath);
+            AutoTagReport proposal = null;
+            await Perform("Analyzing page layout for tags\u2026", async delegate
+            {
+                proposal = await source.PreviewAutoTags(Token);
+            });
+            if (proposal == null || document != source) return;
+
+            var summary = new StringBuilder();
+            foreach (string note in proposal.Notes) summary.AppendLine(note);
+            if (proposal.ArtifactSuggestions.Length != 0)
+            {
+                summary.AppendLine().AppendLine("Review repeated margin text as possible artifacts. The proposal treats this text as content.");
+                foreach (var suggestion in proposal.ArtifactSuggestions)
+                    summary.Append(suggestion.Position).Append(" on pages ").Append(string.Join(", ", suggestion.Pages))
+                        .Append("  ").AppendLine(suggestion.Text);
+            }
+            foreach (var pagePlan in proposal.Pages)
+            {
+                summary.AppendLine().Append("Page ").AppendLine(pagePlan.Page.ToString());
+                foreach (string note in pagePlan.Notes) summary.AppendLine(note);
+                AppendTagPreview(summary, pagePlan.Blocks, 0);
+            }
+            using (var review = new Form { Text = "Review proposed PDF tags", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(690, 470), MinimumSize = new Size(435, 290), MinimizeBox = false })
+            {
+                var text = new TextBox { ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill,
+                    AccessibleName = "Proposed structure in reading order", Text = summary.ToString() };
+                var actions = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 50, Padding = new Padding(9, 6, 9, 0) };
+                var approve = new Button { Text = "Approve and Save As\u2026", AutoSize = true, Enabled = proposal.CanApply,
+                    DialogResult = DialogResult.OK };
+                var close = new Button { Text = proposal.CanApply ? "Cancel" : "Close", AutoSize = true, DialogResult = DialogResult.Cancel };
+                actions.Controls.Add(approve);
+                actions.Controls.Add(close);
+                review.Controls.Add(text);
+                review.Controls.Add(actions);
+                review.CancelButton = close;
+                ColorControl(review);
+                StyleDialog(review);
+                review.ActiveControl = text;
+                if (review.ShowDialog(this) != DialogResult.OK || !proposal.CanApply) return;
+            }
+            using (var destination = new SaveFileDialog { Title = "Save verified tagged copy", DefaultExt = "pdf",
+                Filter = "PDF documents (*.pdf)|*.pdf", OverwritePrompt = false, FileName = filename + "-tagged.pdf" })
+            {
+                if (destination.ShowDialog(this) != DialogResult.OK) return;
+                await Perform("Writing and verifying tags on every page\u2026", async delegate
+                {
+                    await source.SaveAutoTags(destination.FileName, proposal.Approval, Token);
+                    status.Text = "Tagged PDF saved. Open the copy to inspect the new structure.";
+                });
+            }
+        }
+
+        private static void AppendTagPreview(StringBuilder summary, AutoTagBlock[] blocks, int depth)
+        {
+            foreach (var block in blocks)
+            {
+                summary.Append(' ', depth * 2).Append(block.Role);
+                if (!string.IsNullOrEmpty(block.Text)) summary.Append("  ").Append(block.Text);
+                summary.AppendLine();
+                AppendTagPreview(summary, block.Children, depth + 1);
+            }
+        }
+
         private Task ShowSuggestions()
         {
             if (!CanInspect) return Task.FromResult(0);
@@ -2027,6 +2239,308 @@ namespace Pagivault.Windows
             });
         }
 
+        private Task InspectFormParents()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            return Perform("Reading Form ParentTree associations…", async delegate
+            {
+                var report = await document.ReadFormOwners(page, Token);
+                var forms = report.Forms.Select(form => "Form " + form.Object + " · " + form.InvocationSites + " invocation site(s)" +
+                    Environment.NewLine + "ParentTree key " + (form.ParentKey.HasValue ? form.ParentKey.Value.ToString() : "Unavailable") +
+                    " · " + form.KeyStatus.Replace('-', ' ') + Environment.NewLine + string.Join(Environment.NewLine, form.Associations.Select(item =>
+                        (item.Mcid.HasValue ? "MCID " + item.Mcid.Value : "Whole Form") + " · " + item.ContentStatus.Replace('-', ' ') +
+                        " · " + item.OwnerStatus.Replace('-', ' ') + Environment.NewLine + "  Claims: " +
+                        (item.Claims.Length == 0 ? "None" : string.Join(", ", item.Claims.Select(claim => claim.Owner +
+                            (claim.Page.HasValue ? " (page " + claim.Page.Value + ")" : " (page unresolved)")))) +
+                        "  ParentTree: " + (item.MappedOwner ?? "None"))));
+                string rows = report.Forms.Length == 0 ? "No Form ownership records found for this page." : string.Join(Environment.NewLine + Environment.NewLine, forms);
+                SetDetails("Form ParentTree", "Page " + report.Page + (report.Complete ? "" : " · inspection incomplete") +
+                    Environment.NewLine + Environment.NewLine + rows + (report.Notes.Length == 0 ? "" :
+                        Environment.NewLine + Environment.NewLine + string.Join(Environment.NewLine, report.Notes)));
+                status.Text = report.Complete ? "Form ParentTree inspected." : "Form ParentTree inspection incomplete.";
+            });
+        }
+
+        private Task InspectAnnotationParents()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            return Perform("Inspecting annotation ownership…", async delegate
+            {
+                var report = await document.ReadAnnotationOwners(page, Token);
+                var rows = report.Annotations.Select(annotation =>
+                    annotation.Object + "  /" + annotation.Subtype + " · " + annotation.Status.Replace('-', ' ') +
+                    " · " + annotation.Membership.Replace('-', ' ') + Environment.NewLine +
+                    "  ParentTree key " + (annotation.ParentKey.HasValue ? annotation.ParentKey.Value.ToString() : "Unavailable") +
+                    " · " + annotation.KeyStatus.Replace('-', ' ') + FormatAnnotationClaim(annotation.ObjectOwner) +
+                    (annotation.Description == null ? "" : Environment.NewLine + "  Link description  " + annotation.Description) +
+                    string.Concat(annotation.Appearances.Select(appearance => Environment.NewLine + "  Appearance " + appearance.Object +
+                        " · " + appearance.Attachment.Replace('-', ' ') + (appearance.States.Length == 0 ? "" : " · " + string.Join(", ", appearance.States)) +
+                        (appearance.NormalSelection ? " (selected normal)" : "") + " · " + appearance.KeyStatus.Replace('-', ' ') +
+                        string.Concat(appearance.Associations.Select(item => Environment.NewLine + "    MCID " + item.Mcid + " · " +
+                            item.ContentStatus.Replace('-', ' ') + FormatAnnotationClaim(item))))));
+                var text = report.Annotations.Length == 0 ? "No annotation records found." : string.Join(Environment.NewLine + Environment.NewLine, rows);
+                SetDetails("Annotation ownership", "Page " + report.Page + (report.Complete ? "" : " · inspection incomplete") +
+                    Environment.NewLine + Environment.NewLine + text + (report.Notes.Length == 0 ? "" :
+                        Environment.NewLine + Environment.NewLine + string.Join(Environment.NewLine, report.Notes)));
+                status.Text = report.Review ? "Annotation ownership needs review." : "Annotation ownership inspected.";
+            });
+        }
+
+        private static string FormatAnnotationClaim(FormOwnerAssociation item)
+        {
+            return " · " + item.OwnerStatus.Replace('-', ' ') + " · Claims " +
+                (item.Claims.Length == 0 ? "none" : string.Join(", ", item.Claims.Select(claim => claim.Owner))) +
+                " · ParentTree " + (item.MappedOwner ?? "none");
+        }
+
+        private async Task RepairWidgetAssociation()
+        {
+            if (busy || !CanInspect) return;
+            var tag = selected;
+            if (tag == null || tag.Role != "Form") { status.Text = "Select the Form structure tag for the widget."; return; }
+            string answer = Prompt("Form widget object (number[:generation])", "", 30);
+            if (answer == null) return;
+            PdfValue widget;
+            try { widget = ClassicPdf.ParseReferences(answer, 1).Single(); }
+            catch (InvalidDataException error) { status.Text = error.Message; return; }
+            await ApplyEdit(new WorkerEdit { Kind = "repair-widget-association", Number = tag.Number, Generation = tag.Generation,
+                TargetNumber = widget.Number, TargetGeneration = widget.Generation });
+        }
+
+        private Task InspectFormAccessibility()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            return Perform("Inspecting form labels and widget ownership…", async delegate
+            {
+                var report = await document.ReadFormAccessibility(Token);
+                var text = new System.Text.StringBuilder();
+                if (report.HasXfa) text.AppendLine("This document has an XFA form. The inventory covers its AcroForm fields only.").AppendLine();
+                if (report.Fields.Length == 0) text.AppendLine("No AcroForm fields were resolved.");
+                foreach (var field in report.Fields)
+                {
+                    text.AppendLine(field.Object + " · " + (field.QualifiedName ?? "Unnamed field") + " · " + field.Role.Replace('-', ' '));
+                    if (field.DuplicateName) text.AppendLine("  A different field has the same qualified name.");
+                    text.AppendLine("  Tooltip  " + (field.Tooltip ?? "Missing"));
+                    if (field.MappingName != null) text.AppendLine("  Export mapping name  " + field.MappingName);
+                    if (field.TypeSource != null && field.TypeSource != field.Object) text.AppendLine("  Type declared by  " + field.TypeSource);
+                    if (field.Widgets.Length == 0) text.AppendLine("  No widget was resolved.");
+                    foreach (var widget in field.Widgets) AppendFormWidget(text, widget);
+                    text.AppendLine();
+                }
+                if (report.UnassociatedWidgets.Length != 0)
+                {
+                    text.AppendLine("Page widgets without a verified field");
+                    foreach (var widget in report.UnassociatedWidgets) AppendFormWidget(text, widget);
+                    text.AppendLine();
+                }
+                foreach (var note in report.Notes) text.AppendLine(note);
+                SetDetails("Form accessibility", text.ToString());
+                status.Text = report.Review ? "Some form labels or associations need review." : "Form accessibility inspected.";
+            });
+        }
+
+        private static void AppendFormWidget(System.Text.StringBuilder text, FormAccessibilityWidget widget)
+        {
+            text.AppendLine("  Widget " + widget.Object + (widget.Page.HasValue ? " · Page " + widget.Page.Value : "") + " · " + widget.Membership.Replace('-', ' '));
+            text.AppendLine("    Authored name  " + (widget.Label == null ? "Missing" : widget.Label + "  (/" + widget.LabelSource + ")"));
+            if (widget.Caption != null) text.AppendLine("    Appearance caption  " + widget.Caption);
+            if (widget.Description != null) text.AppendLine("    Annotation description  " + widget.Description);
+            text.AppendLine("    Structure  " + (widget.FormTag == null ? "" : widget.FormTag + " · ") + widget.StructureStatus.Replace('-', ' '));
+            if (widget.StructureDescription != null) text.AppendLine("    Tag description  " + widget.StructureDescription);
+        }
+
+        private static string TabModeName(string mode)
+        {
+            switch (mode)
+            {
+                case "S": return "Structure order";
+                case "R": return "Row order";
+                case "C": return "Column order";
+                case "A": return "Annotation array order";
+                case "W": return "Widgets first";
+                case null: return "Viewer default";
+                default: return "Unsupported mode";
+            }
+        }
+
+        private Task InspectAnnotationTabOrder()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            return Perform("Inspecting annotation tab order…", async delegate
+            {
+                var report = await document.ReadAnnotationTabOrder(page, null, Token);
+                var indexed = report.AnnotationArray.ToDictionary(row => row.Object, StringComparer.Ordinal);
+                var order = report.EffectiveOrder.Select((id, index) => (index + 1) + ". " + id + "  /" + indexed[id].Subtype);
+                var annotations = report.AnnotationArray.Select(row => row.Object + "  /" + row.Subtype +
+                    (row.Owner == null ? "" : " · Tag " + row.Owner) + (row.SupportingPopup ? " · Supporting popup" : ""));
+                string sequence = report.OrderSource == "geometry-preview" ? "Geometry preview" :
+                    report.OrderKnown ? "Declared sequence" : "Partial or undetermined sequence";
+                string text = "Page " + report.Page + " · " + TabModeName(report.Mode) + Environment.NewLine + Environment.NewLine +
+                    sequence + Environment.NewLine + string.Join(Environment.NewLine, order) + Environment.NewLine + Environment.NewLine +
+                    "Annotation array" + Environment.NewLine + string.Join(Environment.NewLine, annotations);
+                if (report.StructureOrder.Length != 0)
+                    text += Environment.NewLine + Environment.NewLine + "Verified structure order" + Environment.NewLine + string.Join(Environment.NewLine, report.StructureOrder);
+                if (report.Notes.Length != 0) text += Environment.NewLine + Environment.NewLine + string.Join(Environment.NewLine, report.Notes);
+                SetDetails("Annotation tab order", text);
+                status.Text = report.OrderKnown ? "Annotation tab order inspected." : "Annotation tab order needs review.";
+            });
+        }
+
+        private async Task EditAnnotationTabOrder()
+        {
+            if (busy || !CanInspect) return;
+            int pageIndex = page;
+            AnnotationTabOrderReport report = null;
+            await Perform("Checking supported tab modes…", async delegate { report = await document.ReadAnnotationTabOrder(pageIndex, null, Token); });
+            if (report == null) return;
+            if (report.AllowedModes.Length == 0)
+            {
+                status.Text = "This PDF version cannot record an explicit tab order.";
+                return;
+            }
+            string mode;
+            using (var dialog = new Form { Text = "Page tab order", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(346, 92), FormBorderStyle = FormBorderStyle.FixedDialog, Font = Font,
+                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false })
+            {
+                var choices = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Page tab order",
+                    Width = 320, Location = new Point(12, 12) };
+                choices.Items.AddRange(report.AllowedModes.Select(TabModeName).ToArray());
+                choices.SelectedIndex = Math.Max(0, Array.IndexOf(report.AllowedModes, report.Mode));
+                var accept = new Button { Text = "Apply", Location = new Point(12, 48), AutoSize = true, DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "Cancel", Location = new Point(103, 48), AutoSize = true, DialogResult = DialogResult.Cancel };
+                dialog.Controls.AddRange(new Control[] { choices, accept, cancel });
+                dialog.AcceptButton = accept;
+                dialog.CancelButton = cancel;
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                mode = report.AllowedModes[choices.SelectedIndex];
+            }
+            if (mode != report.Mode) await ApplyEdit(new WorkerEdit { Kind = "set-tab-order", Page = pageIndex, Value = mode });
+        }
+
+        private async Task MoveAnnotationTabOrder()
+        {
+            if (busy || !CanInspect) return;
+            int pageIndex = page;
+            AnnotationTabOrderReport report = null;
+            await Perform("Finding annotations on this page…", async delegate { report = await document.ReadAnnotationTabOrder(pageIndex, null, Token); });
+            if (report == null) return;
+            if (!report.OrderKnown || (report.Mode != "A" && report.Mode != "W"))
+            {
+                status.Text = "Select a page using Annotation array order or Widgets first.";
+                return;
+            }
+            var entries = report.AnnotationArray.Where(row => !row.SupportingPopup).ToArray();
+            if (entries.Length < 2) { status.Text = "The page needs at least two independent annotations."; return; }
+
+            using (var dialog = new Form { Text = "Move annotation in tab order", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(406, 162), FormBorderStyle = FormBorderStyle.FixedDialog, Font = Font,
+                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false })
+            {
+                var moving = new ComboBox { AccessibleName = "Annotation to move", DropDownStyle = ComboBoxStyle.DropDownList,
+                    Location = new Point(12, 27), Width = 376 };
+                var placement = new ComboBox { AccessibleName = "Position relative to the other annotation", DropDownStyle = ComboBoxStyle.DropDownList,
+                    Location = new Point(12, 82), Width = 90 };
+                var anchor = new ComboBox { AccessibleName = "Anchor annotation", DropDownStyle = ComboBoxStyle.DropDownList,
+                    Location = new Point(109, 82), Width = 279 };
+                var accept = new Button { Text = "Move", Location = new Point(12, 120), AutoSize = true, DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "Cancel", Location = new Point(103, 120), AutoSize = true, DialogResult = DialogResult.Cancel };
+                moving.Items.AddRange(entries.Select(row => row.Object + "  /" + row.Subtype).ToArray());
+                placement.Items.AddRange(new[] { "Before", "After" });
+                placement.SelectedIndex = 0;
+                AnnotationTabEntry[] siblings = new AnnotationTabEntry[0];
+                moving.SelectedIndexChanged += delegate
+                {
+                    var selectedEntry = entries[moving.SelectedIndex];
+                    siblings = entries.Where(row => row != selectedEntry && (report.Mode != "W" ||
+                        (row.Subtype == "Widget") == (selectedEntry.Subtype == "Widget"))).ToArray();
+                    anchor.Items.Clear();
+                    anchor.Items.AddRange(siblings.Select(row => row.Object + "  /" + row.Subtype).ToArray());
+                    accept.Enabled = siblings.Length > 0;
+                    if (accept.Enabled) anchor.SelectedIndex = 0;
+                };
+                moving.SelectedIndex = 0;
+                dialog.Controls.AddRange(new Control[] { new Label { Text = "Annotation to move", AutoSize = true, Location = new Point(12, 8) },
+                    moving, new Label { Text = "Place relative to", AutoSize = true, Location = new Point(12, 61) }, placement, anchor, accept, cancel });
+                dialog.AcceptButton = accept;
+                dialog.CancelButton = cancel;
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                var from = entries[moving.SelectedIndex];
+                var to = siblings[anchor.SelectedIndex];
+                await ApplyEdit(new WorkerEdit { Kind = "move-annotation-tab", Page = pageIndex,
+                    Number = from.Number, Generation = from.Generation, TargetNumber = to.Number, TargetGeneration = to.Generation,
+                    Value = placement.SelectedIndex == 0 ? "before" : "after" });
+            }
+        }
+
+        private async Task ReviewAnnotationKeyboardOrder()
+        {
+            if (busy || !CanInspect) return;
+            AnnotationTabOrderReport report = null;
+            await Perform("Preparing keyboard sequence…", async delegate { report = await document.ReadAnnotationTabOrder(page, null, Token); });
+            if (report == null) return;
+            if (!report.OrderKnown || report.EffectiveOrder.Length == 0)
+            {
+                status.Text = "Inspect the annotation order for unresolved or missing entries.";
+                return;
+            }
+            var annotations = report.AnnotationArray.ToDictionary(row => row.Object, StringComparer.Ordinal);
+            AnnotationTabEntry chosen = null;
+            using (var dialog = new Form { Text = "Annotation keyboard sequence", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(518, 376), FormBorderStyle = FormBorderStyle.FixedDialog, Font = Font,
+                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false })
+            {
+                var description = new Label { Location = new Point(12, 11), Size = new Size(488, 44),
+                    Text = "Page " + report.Page + " · " + TabModeName(report.Mode) + (report.OrderSource == "geometry-preview" ? " preview" : "") +
+                        Environment.NewLine + "Use Tab or Shift+Tab to move. Press Enter to inspect the focused annotation." };
+                var sequence = new FlowLayoutPanel { Location = new Point(12, 63), Size = new Size(488, 257), AutoScroll = true,
+                    FlowDirection = FlowDirection.TopDown, WrapContents = false, TabIndex = 0, TabStop = false };
+                foreach (var id in report.EffectiveOrder)
+                {
+                    var entry = annotations[id];
+                    string label = (sequence.Controls.Count + 1) + ". " + entry.Object + "  /" + entry.Subtype +
+                        (entry.Owner == null ? "" : " · Tag " + entry.Owner) +
+                        (entry.Flags.HasValue && (entry.Flags.Value & 35) != 0 ? " · Viewer visibility may vary" : "");
+                    var button = new Button { Text = label, AccessibleName = label, TextAlign = ContentAlignment.MiddleLeft,
+                        Size = new Size(446, 33), TabIndex = sequence.Controls.Count };
+                    button.Enter += delegate { sequence.ScrollControlIntoView(button); };
+                    button.Click += delegate { chosen = entry; dialog.DialogResult = DialogResult.OK; };
+                    sequence.Controls.Add(button);
+                }
+                var close = new Button { Text = "Close", Location = new Point(12, 332), AutoSize = true,
+                    TabIndex = 1, DialogResult = DialogResult.Cancel };
+                dialog.Controls.AddRange(new Control[] { description, sequence, close });
+                dialog.CancelButton = close;
+                dialog.Shown += delegate { sequence.Controls[0].Focus(); };
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                if (dialog.ShowDialog(this) != DialogResult.OK || chosen == null) return;
+            }
+            query.Text = chosen.Number + " " + chosen.Generation;
+            await InspectObject();
+        }
+
+        private Task InspectMarkedContent()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            return Perform("Inspecting marked content…", async delegate
+            {
+                var report = await document.ReadMarkedContent(page, Token);
+                string rows = string.Join(Environment.NewLine + Environment.NewLine, report.Findings.Select(item =>
+                    string.Format("{0} · {1}{2}{3}\r\n{4}", item.Scope, item.Kind.Replace('-', ' '),
+                        item.Mcid.HasValue ? " · MCID " + item.Mcid.Value : "",
+                        item.Offset.HasValue ? " · decoded offset " + item.Offset.Value : "", item.Message)));
+                if (report.Findings.Length == 0) rows = "No issues detected in the inspected content.";
+                SetDetails("Page marked content", "Page " + report.Page + " · " + report.Scopes + " content scope(s)" +
+                    (report.Complete ? "" : " · inspection incomplete") + Environment.NewLine + Environment.NewLine + rows);
+                status.Text = report.Complete ? "Marked content inspected." : "Marked-content inspection incomplete.";
+            });
+        }
+
         private Task InspectOrphanTags()
         {
             if (busy || !CanInspect) return Task.FromResult(0);
@@ -2053,6 +2567,135 @@ namespace Pagivault.Windows
                 return Task.FromResult(0);
             }
             return ApplyEdit(new WorkerEdit { Kind = "repair-parent-owner", Number = tag.Number, Generation = tag.Generation });
+        }
+
+        private Task EditLinkAlternateText()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null || tag.Type != "Link" || tag.Role != "Link")
+            {
+                status.Text = "Select a Link structure tag.";
+                return Task.FromResult(0);
+            }
+            return EnterEdit("Link alternate text", tag.Alt,
+                text => new WorkerEdit { Kind = "set-link-alt", Number = tag.Number, Generation = tag.Generation, Value = text });
+        }
+
+        private async Task EditLinkAnnotationDescription()
+        {
+            if (busy || !CanInspect) return;
+            var tag = selected;
+            if (tag == null || tag.Type != "Link" || tag.Role != "Link")
+            {
+                status.Text = "Select the Link tag that owns the annotation.";
+                return;
+            }
+            AnnotationOwnerReport report = null;
+            await Perform("Finding link annotations on this page…", async delegate { report = await document.ReadAnnotationOwners(page, Token); });
+            if (report == null) return;
+            string owner = DocumentAnalysis.ObjectLabel(ClassicPdf.Reference(tag.Number, tag.Generation));
+            var matches = report.Annotations.Where(row => row.Subtype == "Link" && row.Status == "tagged" &&
+                row.ObjectOwner.MappedOwner == owner).ToArray();
+            if (!report.Complete || matches.Length == 0)
+            {
+                status.Text = "Show a page with a verified link annotation owned by the selected tag.";
+                return;
+            }
+            var annotation = matches[0];
+            if (matches.Length > 1)
+            {
+                string input = Prompt("Choose a link annotation (object[:generation])", annotation.Number + ":" + annotation.Generation, 24);
+                if (input == null) return;
+                PdfValue target;
+                try { target = ClassicPdf.ParseReferences(input, 1).Single(); }
+                catch (InvalidDataException error) { status.Text = error.Message; return; }
+                annotation = matches.SingleOrDefault(row => row.Object == DocumentAnalysis.ObjectLabel(target));
+                if (annotation == null) { status.Text = "Choose an annotation owned by this tag on the current page."; return; }
+            }
+            string value = Prompt("Link annotation description", annotation.Description);
+            if (value == null || value == annotation.Description) return;
+            await ApplyEdit(new WorkerEdit { Kind = "set-link-description", Number = tag.Number, Generation = tag.Generation,
+                TargetNumber = annotation.Number, TargetGeneration = annotation.Generation, Value = value });
+        }
+
+        private Task BindLinkAnnotation(bool move)
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null || tag.Type != "Link" || tag.Role != "Link")
+            {
+                status.Text = "Select the Link tag that should own the annotation.";
+                return Task.FromResult(0);
+            }
+            string input = Prompt(move ? "Link annotation to move (object[:generation])" : "Link annotation to associate (object[:generation])", "", 24);
+            if (input == null) return Task.FromResult(0);
+            try
+            {
+                var target = ClassicPdf.ParseReferences(input, 1).Single();
+                return ApplyEdit(new WorkerEdit { Kind = move ? "move-link-annotation" : "associate-link-annotation",
+                    Number = tag.Number, Generation = tag.Generation, TargetNumber = target.Number, TargetGeneration = target.Generation });
+            }
+            catch (InvalidDataException error)
+            {
+                status.Text = error.Message;
+                return Task.FromResult(0);
+            }
+        }
+
+        private Task RepairAnnotationOwner()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null)
+            {
+                status.Text = "Select the structure tag that claims the annotation.";
+                return Task.FromResult(0);
+            }
+            string input = Prompt("Annotation object[:generation] (blank for a single claim)", "", 24);
+            if (input == null) return Task.FromResult(0);
+            var edit = new WorkerEdit { Kind = "repair-annotation-owner", Number = tag.Number, Generation = tag.Generation };
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(input))
+                {
+                    var annotation = ClassicPdf.ParseReferences(input, 1).Single();
+                    edit.TargetNumber = annotation.Number;
+                    edit.TargetGeneration = annotation.Generation;
+                }
+            }
+            catch (InvalidDataException error)
+            {
+                status.Text = error.Message;
+                return Task.FromResult(0);
+            }
+            return ApplyEdit(edit);
+        }
+
+        private Task RepairFormOwner()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null)
+            {
+                status.Text = "Select the structure tag that claims the Form sequence.";
+                return Task.FromResult(0);
+            }
+            string input = Prompt("Form object[:generation] and MCID (blank for a single claim)", "", 42);
+            if (input == null) return Task.FromResult(0);
+            var edit = new WorkerEdit { Kind = "repair-form-owner", Number = tag.Number, Generation = tag.Generation };
+            var parts = input.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            try
+            {
+                if (parts.Length == 2) Cli.SetFormRepairTarget(edit, parts[0], parts[1]);
+                else if (parts.Length != 0) throw new InvalidDataException("Enter a Form object and its MCID, such as 26 0.");
+            }
+            catch (InvalidDataException error)
+            {
+                status.Text = error.Message;
+                return Task.FromResult(0);
+            }
+            return ApplyEdit(edit);
         }
 
         private async Task ReparentStructureLeaf()
@@ -2186,12 +2829,12 @@ namespace Pagivault.Windows
         private async Task Search()
         {
             if (!CanInspect) return;
-            var term = Prompt("Find in supported tagged text", null);
+            var term = Prompt("Find in supported PDF text", null);
             if (string.IsNullOrWhiteSpace(term)) return;
-            await Perform("Searching supported tagged text…", async delegate
+            await Perform("Searching supported PDF text…", async delegate
             {
-                SetDetails("Tagged text search", await document.Text("search-text", Token, term));
-                status.Text = "Tagged text search complete.";
+                SetDetails("PDF text search", await document.Text("search-text", Token, term, page: page));
+                status.Text = "PDF text search complete.";
             });
         }
 
@@ -2277,6 +2920,45 @@ namespace Pagivault.Windows
             }
         }
 
+        private async Task SmokeTagDrop(string folder)
+        {
+            var root = tree.Nodes[0];
+            root.Expand();
+            var start = root.Nodes[0];
+            var end = root.Nodes[3];
+            draggedTag = start;
+            try
+            {
+                await DropTagAt(new Point(10, root.Bounds.Top + root.Bounds.Height / 2));
+                if (document.Count != 0) throw new InvalidDataException("A drop on the parent added a draft edit.");
+                var point = new Point(10, end.Bounds.Bottom - 3);
+                var screen = tree.PointToScreen(point);
+                var drag = new DragEventArgs(null, 1, screen.X, screen.Y, DragDropEffects.Move, DragDropEffects.None);
+                lastDragScroll = Environment.TickCount;
+                UpdateTagDrag(tree, drag);
+                if (drag.Effect != DragDropEffects.Move || dropTag != end || !dropAfter)
+                    throw new InvalidDataException("The structure drag did not mark the intended insertion position.");
+                await DropTagAt(point);
+            }
+            finally
+            {
+                draggedTag = null;
+                SetTagDrop(null, false);
+            }
+            if (document.Count != 1 || selected == null || selected.Number != 8 || tree.Nodes[0].Nodes[3].Tag != selected)
+                throw new InvalidDataException("The structure drop did not move and retain selection on the dragged tag.");
+            await ChangeHistory(false);
+            if (tree.Nodes[0].Nodes[0].Tag != selected) throw new InvalidDataException("Undo did not restore the dragged tag.");
+            await ChangeHistory(true);
+            if (tree.Nodes[0].Nodes[3].Tag != selected) throw new InvalidDataException("Redo did not restore the drag position.");
+            var path = Path.Combine(folder, "workbench-tag-reordered.pdf");
+            await document.Save(path, CancellationToken.None);
+            var copy = await SandboxDocument.Open(ClassicPdf.ReadFile(path), CancellationToken.None);
+            if (!copy.Snapshot.Tags[0].Children.Select(tag => tag.Number).SequenceEqual(new[] { 9, 12, 13, 8, 24 }))
+                throw new InvalidDataException("Verified Save As did not preserve the drag order after reopening.");
+            await ChangeHistory(false);
+        }
+
         internal async Task Smoke(string input, string screenshot)
         {
             automated = true;
@@ -2287,9 +2969,269 @@ namespace Pagivault.Windows
             await LoadDocument(input);
             if (tree.Nodes.Count != 1 || document.Snapshot.PageCount != 1 || !details.Text.Contains("Engineering fixture"))
                 throw new InvalidDataException("Desktop did not load the expected fixture.");
+            var contentFixture = Path.Combine(folder, "marked-content-scopes.pdf");
+            if (File.Exists(contentFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(contentFixture);
+                await InspectMarkedContent();
+                if (!details.Text.Contains("4 content scope(s)") || !details.Text.Contains("27 0 R · duplicate mcid · MCID 0"))
+                    throw new InvalidDataException("The Inspector did not show the Form XObject marked-content evidence.");
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+            }
+            var formOwnerFixture = Path.Combine(folder, "form-owners-clean.pdf");
+            if (File.Exists(formOwnerFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(formOwnerFixture);
+                await InspectFormParents();
+                if (!details.Text.Contains("Form 26 0 R") || !details.Text.Contains("MCID 0 · sequence present · matched") ||
+                    !details.Text.Contains("Whole Form · form invoked · matched"))
+                    throw new InvalidDataException("The Inspector did not show both kinds of Form ParentTree ownership.");
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+            }
+            var formRepairFixture = Path.Combine(folder, "form-repair-direct.pdf");
+            if (File.Exists(formRepairFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(formRepairFixture);
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 30);
+                await AnswerSmokePrompt("Form object[:generation] and MCID (blank for a single claim)", "", RepairFormOwner);
+                await InspectFormParents();
+                if (!details.Text.Contains("MCID 0 · sequence present · matched"))
+                    throw new InvalidDataException("The desktop Form repair did not restore the owner.");
+                await ChangeHistory(false);
+                await InspectFormParents();
+                if (!details.Text.Contains("MCID 0 · sequence present · missing owner"))
+                    throw new InvalidDataException("Undo did not return the Form owner to its null slot.");
+                await ChangeHistory(true);
+                await document.Save(Path.Combine(folder, "workbench-form-owner-restored.pdf"), CancellationToken.None);
+                await ChangeHistory(false);
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+            }
+            var annotationFixture = Path.Combine(folder, "annotation-owners-clean.pdf");
+            if (File.Exists(annotationFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(annotationFixture);
+                await InspectAnnotationParents();
+                if (!details.Text.Contains("19 0 R  /Link · tagged") || !details.Text.Contains("N/On (selected normal)") ||
+                    !details.Text.Contains("MCID 0 · sequence present · matched"))
+                    throw new InvalidDataException("The annotation inspector did not show both ownership paths and the selected appearance.");
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+            }
+            var annotationRepairFixture = Path.Combine(folder, "annotation-repair-two-claims.pdf");
+            if (File.Exists(annotationRepairFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(annotationRepairFixture);
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 30);
+                const string repairPrompt = "Annotation object[:generation] (blank for a single claim)";
+                await AnswerSmokePrompt(repairPrompt, "19", RepairAnnotationOwner);
+                await AnswerSmokePrompt(repairPrompt, "38", RepairAnnotationOwner);
+                var owners = await document.ReadAnnotationOwners(page, CancellationToken.None);
+                if (!owners.Annotations.Where(row => row.Subtype == "Link").Select(row => row.ParentKey).SequenceEqual(new int?[] { 10, 11 }))
+                    throw new InvalidDataException("The annotation repairs did not allocate distinct keys within the same draft.");
+                await ChangeHistory(false);
+                owners = await document.ReadAnnotationOwners(page, CancellationToken.None);
+                if (owners.Annotations.Single(row => row.Object == "38 0 R").ParentKey.HasValue)
+                    throw new InvalidDataException("Undo did not remove the most recent annotation association.");
+                await ChangeHistory(true);
+                await document.Save(Path.Combine(folder, "workbench-annotation-owners-restored.pdf"), CancellationToken.None);
+                await ChangeHistory(false);
+                await ChangeHistory(false);
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+            }
+            var linkFixture = Path.Combine(folder, "link-binding.pdf");
+            if (File.Exists(linkFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(linkFixture);
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 30);
+                await AnswerSmokePrompt("Link annotation to associate (object[:generation])", "19", () => BindLinkAnnotation(false));
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 31);
+                await AnswerSmokePrompt("Link annotation to move (object[:generation])", "19:0", () => BindLinkAnnotation(true));
+                var moved = await document.ReadAnnotationOwners(page, CancellationToken.None);
+                if (moved.Annotations[0].ObjectOwner.MappedOwner != "31 0 R" || selected.Mcid != 1)
+                    throw new InvalidDataException("The desktop link transfer lost the destination text MCID or annotation owner.");
+                await ChangeHistory(false);
+                var undone = await document.ReadAnnotationOwners(page, CancellationToken.None);
+                if (undone.Annotations[0].ObjectOwner.MappedOwner != "30 0 R") throw new InvalidDataException("Undo did not return the link to the original tag.");
+                await ChangeHistory(true);
+                await document.Save(Path.Combine(folder, "workbench-link-moved.pdf"), CancellationToken.None);
+                int pending = document.Count;
+                await UseSmokeDialog("Link alternate text", dialog => ((Button)dialog.CancelButton).PerformClick(), EditLinkAlternateText);
+                if (document.Count != pending) throw new InvalidDataException("Cancel staged a link description edit.");
+                await AnswerSmokePrompt("Link alternate text", "Open the help center", EditLinkAlternateText);
+                await AnswerSmokePrompt("Link annotation description", "Help center link", EditLinkAnnotationDescription);
+                var described = await document.ReadAnnotationOwners(page, CancellationToken.None);
+                if (selected.Alt != "Open the help center" || described.Annotations[0].Description != "Help center link")
+                    throw new InvalidDataException("The desktop link editors did not update both descriptions in the draft.");
+                await ChangeHistory(false);
+                var originalDescription = await document.ReadAnnotationOwners(page, CancellationToken.None);
+                if (originalDescription.Annotations[0].Description != "Fixture link" || selected.Alt != "Open the help center")
+                    throw new InvalidDataException("Undo did not restore only the annotation description.");
+                await ChangeHistory(true);
+                await document.Save(Path.Combine(folder, "workbench-link-described.pdf"), CancellationToken.None);
+                await ChangeHistory(false);
+                await ChangeHistory(false);
+                await ChangeHistory(false);
+                await ChangeHistory(false);
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+            }
+            var linkReviewFixture = Path.Combine(folder, "link-review.pdf");
+            if (File.Exists(linkReviewFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(linkReviewFixture);
+                await Navigate(1, zoom);
+                await ShowFindings();
+                findingsList.SelectedItem = findingsList.Items.Cast<Finding>().Single(row => row.Rule == DocumentAnalysis.LinkTextRule && row.Object == "30 0 R");
+                if (!details.Text.Contains("Click here")) throw new InvalidDataException("The desktop link label finding omitted recovered text.");
+                await NavigateFinding();
+                if (page != 0 || query.Text != "30 0" || !details.Text.Contains("/S /Link"))
+                    throw new InvalidDataException("The ambiguous link finding did not open its page and structure tag.");
+                await ShowFindings();
+                findingsList.SelectedItem = findingsList.Items.Cast<Finding>().Single(row => row.Rule == DocumentAnalysis.LinkDestinationRule && row.Object == "70 0 R");
+                await NavigateFinding();
+                if (query.Text != "70 0" || !details.Text.Contains("/Dest [99 0 R /Fit]"))
+                    throw new InvalidDataException("The invalid destination finding did not open the link annotation.");
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+            }
+            var accessibleFormFixture = Path.Combine(folder, "accessible-form.pdf");
+            if (File.Exists(accessibleFormFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(accessibleFormFixture);
+                await InspectFormAccessibility();
+                if (!details.Text.Contains("Customer.Name") || !details.Text.Contains("Send request") ||
+                    details.Text.Contains("PRIVATE ENTRY") || details.Text.Contains("PRIVATE ACTION"))
+                    throw new InvalidDataException("The form inspector lost label evidence or displayed a private field value.");
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 31);
+                await UseSmokeDialog("Form widget object (number[:generation])", dialog => ((Button)dialog.CancelButton).PerformClick(), RepairWidgetAssociation);
+                if (document.Count != 0) throw new InvalidDataException("Cancelling changed the form association draft.");
+                await AnswerSmokePrompt("Form widget object (number[:generation])", "61:0", RepairWidgetAssociation);
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 32);
+                await AnswerSmokePrompt("Form widget object (number[:generation])", "62", RepairWidgetAssociation);
+                var attached = await document.ReadFormAccessibility(CancellationToken.None);
+                if (attached.Fields[0].Widgets[1].StructureStatus != "matched" || attached.Fields[2].Widgets[0].StructureStatus != "matched")
+                    throw new InvalidDataException("The workbench did not verify both widget repairs in the same draft.");
+                await ChangeHistory(false);
+                var undone = await document.ReadFormAccessibility(CancellationToken.None);
+                if (undone.Fields[0].Widgets[1].StructureStatus != "matched" || undone.Fields[2].Widgets[0].StructureStatus != "missing-owner")
+                    throw new InvalidDataException("Undo did not restore the prior widget ownership state.");
+                await ChangeHistory(true);
+                await document.Save(Path.Combine(folder, "workbench-accessible-form.pdf"), CancellationToken.None);
+                await ChangeHistory(false);
+                await ChangeHistory(false);
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+            }
+            var tabOrderFixture = Path.Combine(folder, "tab-order-pdf2.pdf");
+            if (File.Exists(tabOrderFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(tabOrderFixture);
+                await InspectAnnotationTabOrder();
+                if (!details.Text.Contains("Geometry preview") || !details.Text.Contains("Verified structure order"))
+                    throw new InvalidDataException("The desktop tab-order inspection omitted the geometry or ownership evidence.");
+                int pending = document.Count;
+                await UseSmokeDialog("Page tab order", dialog => ((Button)dialog.CancelButton).PerformClick(), EditAnnotationTabOrder);
+                if (document.Count != pending) throw new InvalidDataException("Cancelling changed annotation tab order.");
+                await UseSmokeDialog("Page tab order", dialog =>
+                {
+                    dialog.Controls.OfType<ComboBox>().Single().SelectedItem = "Widgets first";
+                    ((Button)dialog.AcceptButton).PerformClick();
+                }, EditAnnotationTabOrder);
+                await UseSmokeDialog("Move annotation in tab order", dialog =>
+                {
+                    var controls = dialog.Controls.OfType<ComboBox>().ToDictionary(control => control.AccessibleName);
+                    controls["Annotation to move"].SelectedItem = "60 0 R  /Link";
+                    controls["Anchor annotation"].SelectedItem = "61 0 R  /Link";
+                    ((Button)dialog.AcceptButton).PerformClick();
+                }, MoveAnnotationTabOrder);
+                var moved = await document.ReadAnnotationTabOrder(page, null, CancellationToken.None);
+                if (moved.Mode != "W" || !moved.EffectiveOrder.SequenceEqual(new[] { "62 0 R", "60 0 R", "61 0 R", "63 0 R" }))
+                    throw new InvalidDataException("The desktop tab-order edits did not update the widget and link sequence.");
+                bool focusVerified = false;
+                await UseSmokeDialog("Annotation keyboard sequence", dialog =>
+                {
+                    var steps = dialog.Controls.OfType<FlowLayoutPanel>().Single().Controls.OfType<Button>().ToArray();
+                    bool startedOnWidget = steps[0].Focused && steps[0].Text.Contains("62 0 R");
+                    dialog.SelectNextControl(steps[0], true, true, true, false);
+                    bool advanced = steps[1].Focused && steps[1].Text.Contains("60 0 R");
+                    dialog.SelectNextControl(steps[1], false, true, true, false);
+                    focusVerified = startedOnWidget && advanced && steps[0].Focused;
+                    steps[1].PerformClick();
+                }, ReviewAnnotationKeyboardOrder);
+                if (!focusVerified || query.Text != "60 0" || !details.Text.Contains("/Subtype /Link"))
+                    throw new InvalidDataException("Keyboard sequence preview did not follow forward and reverse focus order and open the annotation.");
+                await ChangeHistory(false);
+                var prior = await document.ReadAnnotationTabOrder(page, null, CancellationToken.None);
+                if (prior.Mode != "W" || prior.EffectiveOrder[1] != "61 0 R")
+                    throw new InvalidDataException("Undo did not restore the earlier annotation sequence.");
+                await ChangeHistory(true);
+                await document.Save(Path.Combine(folder, "workbench-tab-order.pdf"), CancellationToken.None);
+                await ChangeHistory(false);
+                await ChangeHistory(false);
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+            }
+            var mixedOwnerFixture = Path.Combine(folder, "mixed-owner-repair.pdf");
+            if (File.Exists(mixedOwnerFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(mixedOwnerFixture);
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 32);
+                await AnswerSmokePrompt("Annotation object[:generation] (blank for a single claim)", "", RepairAnnotationOwner);
+                tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 30);
+                await AnswerSmokePrompt("Form object[:generation] and MCID (blank for a single claim)", "", RepairFormOwner);
+                var annotation = await document.ReadAnnotationOwners(page, CancellationToken.None);
+                var form = await document.ReadFormOwners(page, CancellationToken.None);
+                if (annotation.Annotations[0].ObjectOwner.OwnerStatus != "matched" || form.Forms[0].Associations[0].OwnerStatus != "matched")
+                    throw new InvalidDataException("An annotation insertion shifted the Form repair to the wrong ParentTree slot.");
+                await document.Save(Path.Combine(folder, "workbench-mixed-owners-restored.pdf"), CancellationToken.None);
+                await ChangeHistory(false);
+                await ChangeHistory(false);
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+            }
             await PreviewSemanticReadingOrder();
             if (!details.Text.Contains("Tagged reading-order preview") || !details.Text.Contains("Pagivault fixture"))
                 throw new InvalidDataException("The reading-order Inspector did not show supported tagged text.");
+            var autoTagSource = Path.Combine(folder, "auto-tag-source.pdf");
+            if (File.Exists(autoTagSource))
+            {
+                var originalTab = activeTab;
+                int originalCount = tabs.TabCount;
+                await LoadDocument(autoTagSource);
+                bool reviewed = false;
+                await UseSmokeDialog("Review proposed PDF tags", dialog =>
+                {
+                    string summary = dialog.Controls.OfType<TextBox>().Single().Text;
+                    reviewed = summary.Contains("H1  Quarterly notes") && summary.Contains("Figure") &&
+                        summary.Contains("Left column line 1") && dialog.AcceptButton == null;
+                    ((Button)dialog.CancelButton).PerformClick();
+                }, PreviewAutoTags);
+                if (!reviewed || document.Count != 0 || tree.Nodes.Count != 0)
+                    throw new InvalidDataException("Closing the proposed-tag review changed the source or omitted the layout.");
+                await CloseTab();
+                await LoadDocument(Path.Combine(folder, "auto-tag-verified.pdf"));
+                if (tree.Nodes.Count != 1 || document.Snapshot.Tags.Single().Role != "Document")
+                    throw new InvalidDataException("The verified tagged copy did not expose its new structure in the desktop.");
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+                if (tabs.TabCount != originalCount || activeTab != originalTab)
+                    throw new InvalidDataException("The desktop did not restore its tab state after the auto-tag smoke check.");
+                Console.WriteLine("Desktop auto-tag review and cancellation passed, and the verified tags reopened in the structure pane.");
+            }
             var semanticFixture = Path.Combine(folder, "semantic-preview.pdf");
             if (File.Exists(semanticFixture))
             {
@@ -2600,6 +3542,7 @@ namespace Pagivault.Windows
                     await CloseTab();
                 }
                 await LoadDocument(tagged);
+                await SmokeTagDrop(folder);
                 var tableNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 13);
                 await UseSmokeDialog("Structure category", dialog =>
                 {

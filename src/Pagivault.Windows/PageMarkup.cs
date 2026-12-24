@@ -166,6 +166,120 @@ namespace Pagivault.Windows
 
         internal IEnumerable<RectangleF> ChangedBounds { get { return bounds; } }
 
+        internal void CheckScan(SizeF renderedSize)
+        {
+            if (page.Get("Annots") != null || contents.Length == 0 ||
+                Math.Abs(renderedSize.Width * .75 - width) > 1 || Math.Abs(renderedSize.Height * .75 - height) > 1)
+                throw new InvalidDataException("Searchable OCR requires a supported scan page without annotations.");
+            var syntax = source.PageContent(index);
+            var operands = new List<PdfValue>();
+            bool hasImage = false;
+            while (syntax.Skip())
+            {
+                var token = syntax.Read();
+                if (token.Kind != "keyword")
+                {
+                    operands.Add(token);
+                    if (operands.Count > 6) throw UnsupportedScan();
+                    continue;
+                }
+                switch (token.Text)
+                {
+                    case "q": case "Q":
+                        if (operands.Count != 0) throw UnsupportedScan();
+                        break;
+                    case "cm":
+                        if (operands.Count != 6 || operands.Any(value => value.Kind != "number")) throw UnsupportedScan();
+                        break;
+                    case "Do":
+                        if (operands.Count != 1 || operands[0].Kind != "name") throw UnsupportedScan();
+                        var image = source.Dereference(xobjects.Get(operands[0].Text));
+                        if (image == null || !ClassicPdf.Named(image.Get("Subtype"), "Image") || image.Get("OC") != null)
+                            throw UnsupportedScan();
+                        hasImage = true;
+                        break;
+                    default: throw UnsupportedScan();
+                }
+                operands.Clear();
+            }
+            if (!hasImage || operands.Count != 0) throw UnsupportedScan();
+        }
+
+        private static InvalidDataException UnsupportedScan()
+        {
+            return new InvalidDataException("Searchable OCR requires image-only page content. Existing text or unsupported drawing operators were found.");
+        }
+
+        internal Action<ClassicPdf> WriteSearchable(IDictionary<int, string> changes, ref int next, TextArea[] lines)
+        {
+            if (next < 1 || next > 999997) throw new InvalidDataException("The PDF has no supported object numbers for searchable OCR.");
+            var fonts = source.Dereference(resources.Get("Font")) ?? EmptyDictionary();
+            if (fonts.Entries == null) throw new InvalidDataException("Unsupported PDF font resource dictionary.");
+            string font = "PagivaultOCR";
+            for (int suffix = 2; fonts.Get(font) != null; suffix++) font = "PagivaultOCR" + suffix.ToString(CultureInfo.InvariantCulture);
+            var graphics = new StringBuilder("n Q\nq ").Append(matrix).Append(" cm\n");
+            var encoding = Encoding.GetEncoding(1252, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+            var extended = new SortedSet<byte>();
+            foreach (var line in lines)
+            {
+                var text = line.Text.Trim();
+                if (text.Any(char.IsControl)) throw new InvalidDataException("Recognized text contains unsupported control characters.");
+                byte[] bytes;
+                try { bytes = encoding.GetBytes(text); }
+                catch (EncoderFallbackException)
+                {
+                    throw new InvalidDataException("The searchable English PDF font cannot encode some of the recognized text.");
+                }
+                extended.UnionWith(bytes.Where(code => code > 126));
+                double lineHeight = line.Height * height, fontSize = lineHeight / .75;
+                double scale = 100 * line.Width * width / (bytes.Length * fontSize * .6);
+                double baseline = (1 - line.Y - line.Height) * height + lineHeight * .22;
+                graphics.AppendFormat(CultureInfo.InvariantCulture,
+                    "BT /{0} {1:0.######} Tf 3 Tr {2:0.######} Tz 1 0 0 1 {3:0.######} {4:0.######} Tm <{5}> Tj ET\n",
+                    font, fontSize, scale, line.X * width, baseline, BitConverter.ToString(bytes).Replace("-", ""));
+            }
+            graphics.Append("Q\n");
+            if (graphics.Length > 262144) throw new InvalidDataException("The page's searchable text exceeds the drawing budget.");
+            int prefixNumber = next++, layerNumber = next++, mapNumber = next++;
+            changes.Add(prefixNumber, Stream("q\n"));
+            changes.Add(layerNumber, Stream(graphics.ToString()));
+            changes.Add(mapNumber, Stream(SearchableFontMap(extended, encoding)));
+            var updatedFonts = source.Replace(fonts, font,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding /ToUnicode " + Reference(mapNumber) + " >>");
+            var updatedResources = source.Replace(resources, "Font", updatedFonts);
+            var updatedContents = new[] { Reference(prefixNumber) }.Concat(contents).Concat(new[] { Reference(layerNumber) }).ToArray();
+            changes[reference.Number] = ReplacePageContents(updatedResources, updatedContents);
+            var expectedText = string.Join("\n", lines.Select(line => line.Text.Trim()));
+            return saved =>
+            {
+                CheckSavedPage(saved, updatedResources, updatedContents);
+                if (MarkedText.ReadUntaggedPage(saved, index) != expectedText)
+                    throw new InvalidDataException("The searchable PDF text did not survive reopening.");
+            };
+        }
+
+        private static string SearchableFontMap(SortedSet<byte> extended, Encoding encoding)
+        {
+            var map = new StringBuilder("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n" +
+                "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n" +
+                "/CMapName /PagivaultOCR def\n/CMapType 2 def\n" +
+                "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n" +
+                "1 beginbfrange\n<20> <7E> <0020>\nendbfrange\n");
+            var codes = extended.ToArray();
+            for (int start = 0; start < codes.Length; start += 100)
+            {
+                int count = Math.Min(100, codes.Length - start);
+                map.Append(count.ToString(CultureInfo.InvariantCulture)).Append(" beginbfchar\n");
+                foreach (byte code in codes.Skip(start).Take(count))
+                {
+                    var character = encoding.GetString(new[] { code })[0];
+                    map.AppendFormat(CultureInfo.InvariantCulture, "<{0:X2}> <{1:X4}>\n", code, (int)character);
+                }
+                map.Append("endbfchar\n");
+            }
+            return map.Append("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n").ToString();
+        }
+
         internal Action<ClassicPdf> Write(IDictionary<int, string> changes, ref int next, string textStream)
         {
             if (next < 1 || next > 999998) throw new InvalidDataException("The PDF has no supported object numbers for page markup.");
@@ -184,22 +298,30 @@ namespace Pagivault.Windows
             changes.Add(suffixNumber, Stream("n Q\n/Artifact BMC /" + name + " Do EMC\n"));
             string updatedObjects = source.Replace(xobjects, name, formReference);
             string updatedResources = source.Replace(resources, "XObject", updatedObjects);
-            string updatedPage = source.Replace(page, "Resources", updatedResources);
-            byte[] dictionary = PdfSyntax.Bytes.GetBytes(updatedPage);
             var updatedContents = new[] { prefix }.Concat(textStream == null ? contents : new[] { textStream }).Concat(new[] { suffix }).ToArray();
-            changes[reference.Number] = source.Replace(new PdfSyntax(dictionary, 0, dictionary.Length).Read(), "Contents",
-                "[" + string.Join(" ", updatedContents) + "]");
+            changes[reference.Number] = ReplacePageContents(updatedResources, updatedContents);
             return saved =>
             {
-                var reopenedPage = saved.Resolve(saved.Pages[index]);
-                var savedContents = reopenedPage.Get("Contents");
-                var savedResources = reopenedPage.Get("Resources");
-                if (savedContents == null || savedContents.Items == null ||
-                    !savedContents.Items.Select(saved.Raw).SequenceEqual(updatedContents) ||
-                    savedResources == null || saved.Raw(savedResources) != updatedResources ||
-                    !saved.DecodedStream(ClassicPdf.Reference(formNumber, 0), 262144).SequenceEqual(PdfSyntax.Bytes.GetBytes(graphics)))
+                CheckSavedPage(saved, updatedResources, updatedContents);
+                if (!saved.DecodedStream(ClassicPdf.Reference(formNumber, 0), 262144).SequenceEqual(PdfSyntax.Bytes.GetBytes(graphics)))
                     throw new InvalidDataException("Page markup did not survive reopening with the original content streams.");
             };
+        }
+
+        private string ReplacePageContents(string updatedResources, string[] updatedContents)
+        {
+            byte[] dictionary = PdfSyntax.Bytes.GetBytes(source.Replace(page, "Resources", updatedResources));
+            return source.Replace(new PdfSyntax(dictionary, 0, dictionary.Length).Read(), "Contents", "[" + string.Join(" ", updatedContents) + "]");
+        }
+
+        private void CheckSavedPage(ClassicPdf saved, string resources, string[] contents)
+        {
+            var reopenedPage = saved.Resolve(saved.Pages[index]);
+            var savedContents = reopenedPage.Get("Contents");
+            var savedResources = reopenedPage.Get("Resources");
+            if (savedContents == null || savedContents.Items == null || !savedContents.Items.Select(saved.Raw).SequenceEqual(contents) ||
+                savedResources == null || saved.Raw(savedResources) != resources)
+                throw new InvalidDataException("Page resources or original content stream references changed during export.");
         }
 
         internal static void VerifyRaster(Bitmap before, Bitmap after, IEnumerable<RectangleF> allowed)

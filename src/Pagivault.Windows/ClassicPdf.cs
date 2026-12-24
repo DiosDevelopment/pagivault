@@ -31,7 +31,7 @@ namespace Pagivault.Windows
         internal readonly List<PdfTag> Children = new List<PdfTag>();
     }
 
-    internal sealed class ClassicPdf
+    internal sealed partial class ClassicPdf
     {
         internal const int InputLimit = 64 * 1024 * 1024;
         private readonly Dictionary<int, PdfObject> objects = new Dictionary<int, PdfObject>();
@@ -59,7 +59,7 @@ namespace Pagivault.Windows
         internal sealed class ParentTreeEntry
         {
             internal PdfValue Owners, Leaf;
-            internal int OwnersIndex;
+            internal int Key, OwnersIndex;
         }
 
         internal static byte[] ReadFile(string path, FileShare share = FileShare.Read)
@@ -84,8 +84,8 @@ namespace Pagivault.Windows
             Source = source;
             if (source.Length < 30 || source.Length > InputLimit) throw new InvalidDataException("Invalid PDF input size.");
             var header = PdfSyntax.Bytes.GetString(source, 0, Math.Min(source.Length, 16));
-            var version = Regex.Match(header, @"\A%PDF-(1\.[0-7])(?=[\r\n])");
-            if (!version.Success) throw new InvalidDataException("This build supports classic PDF 1.x headers at byte zero.");
+            var version = Regex.Match(header, @"\A%PDF-(1\.[0-7]|2\.0)(?=[\r\n])");
+            if (!version.Success) throw new InvalidDataException("Choose a PDF 1.x or 2.0 with a header at byte zero.");
             Version = version.Groups[1].Value;
             int start = Math.Max(0, source.Length - 8192);
             var tail = PdfSyntax.Bytes.GetString(source, start, source.Length - start);
@@ -504,11 +504,12 @@ namespace Pagivault.Windows
         {
             if (depth > 48 || tagIds.Count >= 10000)
                 throw new InvalidDataException("Logical structure exceeded the inspection budget.");
-            foreach (var item in Children(items))
+            var resolved = Dereference(items);
+            foreach (var item in Children(resolved != null && resolved.Items != null ? resolved : items))
             {
                 if (item.Kind != "reference") continue;
                 var node = Resolve(item);
-                if (Named(node.Get("Type"), "MCR") || Named(node.Get("Type"), "OBJR")) continue;
+                if (node.Kind == "number" || node.Kind == "null" || Named(node.Get("Type"), "MCR") || Named(node.Get("Type"), "OBJR")) continue;
                 if (!tagIds.Add(item.Number) || !Same(node.Get("P"), parent) || node.Get("S") == null || node.Get("S").Kind != "name")
                     throw new InvalidDataException("Invalid or repeated structure element.");
                 var currentPage = node.Get("Pg") ?? page;
@@ -521,9 +522,12 @@ namespace Pagivault.Windows
                 var marked = node.Get("K");
                 if (marked != null && tag.Page >= 0)
                 {
-                    var mcid = marked.Kind == "number" ? marked :
-                        (Named(marked.Get("Type"), "MCR") && marked.Get("Stm") == null && marked.Get("StmOwn") == null &&
-                         (marked.Get("Pg") == null || Same(marked.Get("Pg"), currentPage)) ? marked.Get("MCID") : null);
+                    // A Link may hold page content and an OBJR in the same /K array.
+                    var content = Children(Dereference(marked)).Select(Dereference).Where(kid => !Named(kid.Get("Type"), "OBJR")).Take(2).ToArray();
+                    var itemContent = content.Length == 1 ? content[0] : null;
+                    var mcid = itemContent == null ? null : itemContent.Kind == "number" ? itemContent :
+                        (Named(itemContent.Get("Type"), "MCR") && itemContent.Get("Stm") == null && itemContent.Get("StmOwn") == null &&
+                         (itemContent.Get("Pg") == null || Same(itemContent.Get("Pg"), currentPage)) ? itemContent.Get("MCID") : null);
                     if (mcid != null)
                     {
                         int claimed = mcid.Integer();
@@ -638,7 +642,7 @@ namespace Pagivault.Windows
                         int key = nums.Items[i].Integer();
                         if (key < 0 || parentEntries.ContainsKey(key) || parentEntries.Count >= 30000)
                             throw new InvalidDataException("Invalid or repeated PDF ParentTree keys.");
-                        parentEntries.Add(key, new ParentTreeEntry { Owners = nums.Items[i + 1], OwnersIndex = i + 1,
+                        parentEntries.Add(key, new ParentTreeEntry { Key = key, Owners = nums.Items[i + 1], OwnersIndex = i + 1,
                             Leaf = item.Kind == "reference" && node.Get("Nums").Items != null ? item : null });
                     }
                 }
@@ -661,7 +665,7 @@ namespace Pagivault.Windows
                 entry.Owners.Items[association.Mcid].Kind != "null")
                 throw new InvalidDataException("Repair requires an explicit null slot in a direct owner array on an indirect number-tree leaf.");
             RequireUnsharedParentKey(Pages[tag.Page], report.ParentKey.Value);
-            PageMarkedContent.RequireUniqueSequence(this, tag.Page, association.Mcid);
+            MarkedContentAudit.RequireUniqueSequence(this, tag.Page, association.Mcid);
             return entry;
         }
 
@@ -768,9 +772,50 @@ namespace Pagivault.Windows
                 PdfSyntax.Bytes.GetString(dictionary.Buffer, end, dictionary.End - end);
         }
 
-        internal byte[] Incremental(IDictionary<int, string> changes)
+        internal byte[] Incremental(IDictionary<int, string> changes, bool tabOrderOnly = false, Dictionary<int, HashSet<string>> widgetScope = null)
         {
-            RequireEditable();
+            RequireEditable(tabOrderOnly || widgetScope != null);
+            if (widgetScope != null)
+            {
+                var references = ObjectReferences().ToDictionary(reference => reference.Number);
+                foreach (var edit in changes)
+                {
+                    PdfValue reference;
+                    HashSet<string> allowed;
+                    if (tabOrderOnly && !widgetScope.ContainsKey(edit.Key)) continue;
+                    if (!references.TryGetValue(edit.Key, out reference) || !widgetScope.TryGetValue(edit.Key, out allowed))
+                        throw new InvalidDataException("A widget repair can only update its verified existing objects.");
+                    var current = Resolve(reference);
+                    var bytes = PdfSyntax.Bytes.GetBytes(edit.Value);
+                    var syntax = new PdfSyntax(bytes, 0, bytes.Length);
+                    var updated = syntax.Read();
+                    if (syntax.Skip() || current.Entries == null || updated.Entries == null || !current.Entries.Keys.Concat(updated.Entries.Keys)
+                        .Where(key => !allowed.Contains(key)).All(key => current.Get(key) != null && updated.Get(key) != null && Raw(current.Get(key)) == Raw(updated.Get(key))))
+                        throw new InvalidDataException("A widget repair changed a property outside its verified scope.");
+                }
+            }
+            if (tabOrderOnly)
+            {
+                var pages = Pages.ToDictionary(reference => reference.Number);
+                foreach (var edit in changes)
+                {
+                    if (widgetScope != null && widgetScope.ContainsKey(edit.Key)) continue;
+                    PdfValue reference;
+                    if (!pages.TryGetValue(edit.Key, out reference))
+                        throw new InvalidDataException("A tab-order revision may only update pages.");
+                    var current = Resolve(reference);
+                    var bytes = PdfSyntax.Bytes.GetBytes(edit.Value);
+                    var syntax = new PdfSyntax(bytes, 0, bytes.Length);
+                    var updated = syntax.Read();
+                    var priorMode = current.Get("Tabs");
+                    var newMode = updated.Get("Tabs");
+                    if (syntax.Skip() || updated.Entries == null || updated.Entries.Count != current.Entries.Count + (priorMode == null ? 1 : 0) ||
+                        newMode == null || (newMode.Kind != "name" && (priorMode == null || Raw(priorMode) != Raw(newMode))) || current.Entries.Any(entry =>
+                            entry.Key != "Tabs" && entry.Key != "Annots" && (updated.Get(entry.Key) == null || Raw(updated.Get(entry.Key)) != Raw(entry.Value))) ||
+                        !PreservesTabAnnotationMembership(current.Get("Annots"), updated.Get("Annots")))
+                        throw new InvalidDataException("A tab-order revision may only change /Tabs and reorder the same annotations.");
+                }
+            }
             using (var stream = new MemoryStream())
             {
                 stream.Write(Source, 0, Source.Length);
@@ -812,11 +857,19 @@ namespace Pagivault.Windows
             return Math.Max(declared == null ? 1 : declared.Integer(), objects.Keys.Max() + 1);
         }
 
-        private void RequireEditable()
+        internal void RequireEditable(bool tabOrderOnly = false)
         {
+            if (!tabOrderOnly && (Version == "2.0" || Catalog.Get("AcroForm") != null || Catalog.Get("Version") != null))
+                throw new InvalidDataException("This edit requires a PDF 1.x document without forms or a version override.");
+            if (tabOrderOnly && Catalog.Get("AcroForm") != null)
+            {
+                var form = Dereference(Catalog.Get("AcroForm"));
+                if (form.Kind != "null" && (form.Entries == null || ReadTabEntry(form, "XFA") != null))
+                    throw new InvalidDataException("Page order and widget association edits require a standard PDF form without XFA.");
+            }
+            if (Catalog.Get("Perms") != null)
+                throw new InvalidDataException("Documents with permissions or certification are outside the edit scope.");
             if (editingChecked) return;
-            if (Catalog.Get("AcroForm") != null || Catalog.Get("Perms") != null || Catalog.Get("Version") != null)
-                throw new InvalidDataException("Version overrides, forms and signatures are outside the edit scope.");
             foreach (var reference in ObjectReferences())
             {
                 var node = Resolve(reference);

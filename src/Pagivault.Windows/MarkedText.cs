@@ -134,7 +134,7 @@ namespace Pagivault.Windows
             {
                 if (item.Kind == "number")
                 {
-                    if (item.Real() < -180) result.Append(' ');
+                    if (IsWordGap(item.Real())) result.Append(' ');
                 }
                 else
                 {
@@ -146,6 +146,8 @@ namespace Pagivault.Windows
             }
             return result.ToString();
         }
+
+        internal static bool IsWordGap(double adjustment) { return adjustment < -180; }
 
         private static PdfValue GetFonts(ClassicPdf document, int index)
         {
@@ -170,7 +172,7 @@ namespace Pagivault.Windows
                 var mapping = UnicodeFontMap.Read(document, unicode);
                 return mapping == null ? null : (Func<byte[], string>)mapping.Decode;
             }
-            if (export)
+            if (export || font.Get("Widths") == null)
             {
                 var editableFont = TextEditFont.Open(document, reference);
                 if (editableFont != null) return editableFont.Decode;

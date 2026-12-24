@@ -14,6 +14,7 @@ namespace Pagivault.Windows
         {
             internal PdfValue Operand;
             internal bool Array;
+            internal int Start, OperatorOffset, End;
         }
 
         private sealed class Line
@@ -53,11 +54,17 @@ namespace Pagivault.Windows
         private readonly int page;
         private readonly List<Line> lines = new List<Line>();
         private readonly byte[] content;
+        private readonly bool planTags;
+        private double leftEdge, bottomEdge;
+        private int pageTurn;
+        private readonly List<TagPaint> figures = new List<TagPaint>();
+        private bool foreignMarks;
 
-        internal PageTextEditor(ClassicPdf source, int page)
+        internal PageTextEditor(ClassicPdf source, int page, bool planTags = false)
         {
             this.source = source;
             this.page = page;
+            this.planTags = planTags;
             if (page < 0 || page >= source.Pages.Count) throw new InvalidDataException("Choose an existing PDF page.");
             try
             {
@@ -65,24 +72,44 @@ namespace Pagivault.Windows
                 PdfValue media = null, crop = null, resources = null, turn = null;
                 for (var node = dictionary; node != null; node = source.Dereference(node.Get("Parent")))
                 {
-                    if (node.Get("UserUnit") != null) return;
+                    if (!planTags && node.Get("UserUnit") != null) return;
                     if (turn == null) turn = source.Dereference(node.Get("Rotate"));
                     if (crop == null) crop = source.Dereference(node.Get("CropBox"));
                     if (media == null) media = source.Dereference(node.Get("MediaBox"));
                     if (resources == null) resources = source.Dereference(node.Get("Resources"));
                 }
-                if (media == null || media.Items == null || media.Items.Count != 4 || media.Items[0].Real() != 0 || media.Items[1].Real() != 0) return;
-                if (turn != null && turn.Integer() % 360 != 0) return;
-                if (crop != null && (crop.Items == null || crop.Items.Count != 4 ||
-                    !crop.Items.Zip(media.Items, (a, b) => a.Real() == b.Real()).All(equal => equal))) return;
-                double width = media.Items[2].Real(), height = media.Items[3].Real();
+                if (media == null || media.Items == null || media.Items.Count != 4) return;
+                var box = media.Items.Select(item => item.Real()).ToArray();
+                pageTurn = turn == null ? 0 : (turn.Integer() % 360 + 360) % 360;
+                if (pageTurn % 90 != 0 || (!planTags && (pageTurn != 0 || box[0] != 0 || box[1] != 0))) return;
+                if (crop != null)
+                {
+                    if (crop.Items == null || crop.Items.Count != 4) return;
+                    var clip = crop.Items.Select(item => item.Real()).ToArray();
+                    if (!planTags && !clip.SequenceEqual(box)) return;
+                    for (int i = 0; i < 4; i++) box[i] = i < 2 ? Math.Max(box[i], clip[i]) : Math.Min(box[i], clip[i]);
+                }
+                leftEdge = box[0]; bottomEdge = box[1];
+                double width = box[2] - leftEdge, height = box[3] - bottomEdge;
                 if (!(width > 0 && width <= 14400 && height > 0 && height <= 14400)) return;
                 var fonts = resources == null ? null : source.Dereference(resources.Get("Font"));
-                if (fonts == null || fonts.Entries == null) return;
+                if (!planTags && (fonts == null || fonts.Entries == null)) return;
                 content = source.PageContentBytes(page);
-                if (content != null) Scan(fonts, width, height);
+                if (content != null) Scan(fonts, width, height, planTags && resources != null ? source.Dereference(resources.Get("XObject")) : null);
             }
-            catch (InvalidDataException) { lines.Clear(); }
+            catch (InvalidDataException) { lines.Clear(); figures.Clear(); foreignMarks = true; }
+        }
+
+        internal byte[] TagContent { get { return content; } }
+        internal bool HasForeignMarks { get { return foreignMarks; } }
+        internal IEnumerable<TagPaint> TagItems
+        {
+            get
+            {
+                return lines.Select(line => new TagPaint { Text = line.Text.ToString(), Bounds = line.Bounds, Size = line.Height,
+                    Start = line.Parts[0].Start, End = line.Parts[line.Parts.Count - 1].End,
+                    Offsets = line.Parts.Select(part => part.OperatorOffset).ToArray() }).Concat(figures);
+            }
         }
 
         internal bool HasEdits { get { return lines.Any(line => line.Replacement != null); } }
@@ -142,7 +169,7 @@ namespace Pagivault.Windows
             return reference;
         }
 
-        private void Scan(PdfValue fonts, double width, double height)
+        private void Scan(PdfValue fonts, double width, double height, PdfValue xobjects)
         {
             var blocked = new HashSet<int>(PdfEdits.Flatten(source.Tags).Where(tag => tag.Page == page &&
                 tag.Dictionary.Get("ActualText") != null && tag.Mcid >= 0).Select(tag => tag.Mcid));
@@ -159,7 +186,7 @@ namespace Pagivault.Windows
             double advance = 0;
             Action finish = () =>
             {
-                if (line != null && eligible && lines.Count < 160 && line.Parts.Count > 0 &&
+                if (line != null && eligible && lines.Count < (planTags ? 600 : 160) && line.Parts.Count > 0 &&
                     !string.IsNullOrWhiteSpace(line.Text.ToString())) AddIfOnPage(line, width, height);
             };
             Action begin = () =>
@@ -206,6 +233,7 @@ namespace Pagivault.Windows
                         marked.Push((marked.Count > 0 && marked.Peek()) || operands[0].IsName("Artifact") ||
                             (property != null && (property.Entries == null || property.Get("ActualText") != null)) ||
                             (mcid != null && blocked.Contains(mcid.Integer())));
+                        if (planTags && !operands[0].IsName("Artifact")) foreignMarks = true;
                         if (line != null) eligible = false;
                         break;
                     case "EMC":
@@ -229,7 +257,7 @@ namespace Pagivault.Windows
                         TextEditFont font;
                         if (!knownFonts.TryGetValue(name, out font))
                         {
-                            try { font = TextEditFont.Open(source, fonts.Get(name)); }
+                            try { font = fonts == null ? null : TextEditFont.Open(source, fonts.Get(name)); }
                             catch (InvalidDataException) { font = null; }
                             knownFonts.Add(name, font);
                         }
@@ -288,8 +316,24 @@ namespace Pagivault.Windows
                             accepted = eligible && supported &&
                                 AddPart(line, state.Font, state.Size, origin, piece, op == "TJ", ref advance);
                         }
+                        if (accepted && planTags)
+                        {
+                            var part = line.Parts[line.Parts.Count - 1];
+                            part.Start = operands[0].Start;
+                            part.OperatorOffset = value.Start;
+                            part.End = value.End;
+                        }
                         eligible = accepted;
                         independent = false;
+                        break;
+                    case "Do":
+                        if (line != null) { eligible = false; independent = false; }
+                        else if (planTags && marked.Count == 0 && xobjects != null && operands.Count == 1 && operands[0].Kind == "name")
+                        {
+                            var image = source.Dereference(xobjects.Get(operands[0].Text));
+                            if (image != null && ClassicPdf.Named(image.Get("Subtype"), "Image") && figures.Count < 200)
+                                AddTagFigure(state.Canvas, width, height, operands[0], value);
+                        }
                         break;
                     case "g": case "rg": case "k": case "G": case "RG": case "K":
                         if (line != null && line.Parts.Count != 0) styleChanged = true;
@@ -313,8 +357,10 @@ namespace Pagivault.Windows
             {
                 if (array && item.Kind == "number")
                 {
-                    double spacing = -item.Real() / 1000;
+                    double adjustment = item.Real();
+                    double spacing = -adjustment / 1000;
                     if (Math.Abs(spacing) > 0.35) return false;
+                    if (MarkedText.IsWordGap(adjustment)) text.Append(' ');
                     length += spacing * size;
                 }
                 else
@@ -346,11 +392,35 @@ namespace Pagivault.Windows
 
         private void AddIfOnPage(Line line, double width, double height)
         {
-            double left = Math.Max(0, line.FirstX - line.Height * 0.13), right = Math.Min(width, line.EndX + line.Height * 0.15);
-            double top = Math.Max(0, height - line.Baseline - line.Height * 1.02), bottom = Math.Min(height, height - line.Baseline + line.Height * 0.32);
-            if (!(line.FirstX >= 0 && line.EndX <= width && right > left && bottom > top && line.EndX > line.FirstX)) return;
-            line.Bounds = RectangleF.FromLTRB((float)(left / width), (float)(top / height), (float)(right / width), (float)(bottom / height));
+            double x = line.FirstX - leftEdge, end = line.EndX - leftEdge, y = line.Baseline - bottomEdge;
+            double left = Math.Max(0, x - line.Height * 0.13), right = Math.Min(width, end + line.Height * 0.15);
+            double top = Math.Max(0, height - y - line.Height * 1.02), bottom = Math.Min(height, height - y + line.Height * 0.32);
+            if (!(x >= 0 && end <= width && right > left && bottom > top && end > x)) return;
+            line.Bounds = ViewBounds(left, top, right, bottom, width, height);
             lines.Add(line);
+        }
+
+        private RectangleF ViewBounds(double left, double top, double right, double bottom, double width, double height)
+        {
+            float x1 = (float)(left / width), x2 = (float)(right / width), y1 = (float)(top / height), y2 = (float)(bottom / height);
+            switch (pageTurn)
+            {
+                case 90: return RectangleF.FromLTRB(1 - y2, x1, 1 - y1, x2);
+                case 180: return RectangleF.FromLTRB(1 - x2, 1 - y2, 1 - x1, 1 - y1);
+                case 270: return RectangleF.FromLTRB(y1, 1 - x2, y2, 1 - x1);
+                default: return RectangleF.FromLTRB(x1, y1, x2, y2);
+            }
+        }
+
+        private void AddTagFigure(Transform matrix, double width, double height, PdfValue operand, PdfValue op)
+        {
+            var xs = new[] { matrix.X, matrix.X + matrix.A, matrix.X + matrix.C, matrix.X + matrix.A + matrix.C };
+            var ys = new[] { matrix.Y, matrix.Y + matrix.B, matrix.Y + matrix.D, matrix.Y + matrix.B + matrix.D };
+            double left = Math.Max(0, xs.Min() - leftEdge), right = Math.Min(width, xs.Max() - leftEdge);
+            double top = Math.Max(0, height - ys.Max() + bottomEdge), bottom = Math.Min(height, height - ys.Min() + bottomEdge);
+            if (right > left && bottom > top)
+                figures.Add(new TagPaint { Bounds = ViewBounds(left, top, right, bottom, width, height),
+                    Start = operand.Start, End = op.End, Offsets = new[] { op.Start }, Image = true });
         }
 
         private static Transform Matrix(IList<PdfValue> values)

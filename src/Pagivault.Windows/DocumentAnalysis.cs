@@ -32,12 +32,13 @@ namespace Pagivault.Windows
 
     internal static class DocumentAnalysis
     {
-        internal const string RuleSetVersion = "1";
+        internal const string RuleSetVersion = "2";
+        internal const string LinkTextRule = "PV-LINK-TEXT", LinkDestinationRule = "PV-LINK-DESTINATION";
         private const string LanguageRule = "PV-LANG", TitleRule = "PV-TITLE", StructureRule = "PV-STRUCTURE",
             OrderRule = "PV-READING-ORDER", FigureRule = "PV-FIGURE", HeadingRule = "PV-HEADING",
             TableHeadersRule = "PV-TABLE-HEADERS", HeaderAssociationRule = "PV-HEADER-ASSOCIATION";
         internal static readonly string[] RuleIdentifiers = { LanguageRule, TitleRule, StructureRule, OrderRule,
-            FigureRule, HeadingRule, TableHeadersRule, HeaderAssociationRule };
+            FigureRule, HeadingRule, TableHeadersRule, HeaderAssociationRule, LinkTextRule, LinkDestinationRule };
         internal static bool MatchesTagType(string type, string role, string query)
         {
             return string.Equals(type, query, StringComparison.OrdinalIgnoreCase) ||
@@ -171,6 +172,7 @@ namespace Pagivault.Windows
                 if (tag.Role == "TH" && TableAttribute(pdf, tag, "Scope") == null && TableAttribute(pdf, tag, "Headers") == null)
                     findings.Add(new Finding(HeaderAssociationRule, "Manual", "Header has no directly resolved /Scope or /Headers. Review cell associations.", "ISO 32000-1 §14.8.5", tag));
             }
+            pdf.AddLinkFindings(findings);
             return findings;
         }
 

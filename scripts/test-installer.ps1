@@ -31,8 +31,9 @@ function Test-InstalledPayload([string]$Directory) {
     $desktop = Get-ChildItem -LiteralPath $Directory -Recurse -Filter Pagivault.exe | Select-Object -First 1
     $console = Get-ChildItem -LiteralPath $Directory -Recurse -Filter Pagivault-Cli.exe | Select-Object -First 1
     $license = Get-ChildItem -LiteralPath $Directory -Recurse -Filter LICENSE.txt | Select-Object -First 1
-    if ($null -eq $desktop -or $null -eq $console -or $null -eq $license) { throw 'Incomplete MSI payload.' }
-    foreach ($file in @($desktop, $console, $license)) {
+    $notices = Get-ChildItem -LiteralPath $Directory -Recurse -Filter FONT_DATA_NOTICES.txt | Select-Object -First 1
+    if ($null -eq $desktop -or $null -eq $console -or $null -eq $license -or $null -eq $notices) { throw 'Incomplete MSI payload.' }
+    foreach ($file in @($desktop, $console, $license, $notices)) {
         $expected = Get-FileHash -LiteralPath (Join-Path $reference $file.Name) -Algorithm SHA256
         if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $expected.Hash) {
             throw "MSI payload hash differs for $($file.Name)."

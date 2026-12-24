@@ -131,6 +131,12 @@ namespace Pagivault.Windows
             if (operation == "repair") return await PdfRepair.RepairedBytes(source);
             if (operation == "diagnose") return WorkerWire.Json(Cli.Diagnose(source));
             if (operation == "stress-parser") return WorkerWire.Json(ProductionChecks.Stress(source));
+            if (operation == "auto-tag-preview" || operation == "auto-tag")
+            {
+                var proposal = new AutoTag(new ClassicPdf(source));
+                if (operation == "auto-tag-preview") return WorkerWire.Json(proposal.Report);
+                return await proposal.Build(request.Approval);
+            }
             if (operation == "ocr-text")
                 using (var renderer = await WindowsRenderer.Open(source))
                 {
@@ -144,6 +150,12 @@ namespace Pagivault.Windows
                     if (renderer.PasswordProtected) throw new InvalidDataException("Create OCR copies from unencrypted PDFs.");
                     return await OcrCopy.Build(renderer);
                 }
+            if (operation == "ocr-searchable")
+            {
+                var scan = new ClassicPdf(source);
+                using (var renderer = await WindowsRenderer.Open(source))
+                    return await OcrCopy.Searchable(scan, renderer, request.Page);
+            }
             bool viewing = operation == "display" || operation == "thumbnails" || operation == "render" || operation == "sample-page-region";
             ClassicPdf original = null;
             string inspectionError = null;
@@ -223,10 +235,15 @@ namespace Pagivault.Windows
                 case "table-grid": return WorkerWire.Json(TableGrid.Read(current, ClassicPdf.Reference(request.Number, request.Generation)));
                 case "export-table": return WorkerWire.Json(TableExport.Read(current, ClassicPdf.Reference(request.Number, request.Generation)));
                 case "parent-tree": return WorkerWire.Json(current.InspectParentTree(request.Page));
+                case "form-owners": return WorkerWire.Json(current.InspectFormOwners(request.Page));
+                case "annotation-owners": return WorkerWire.Json(current.InspectAnnotationOwners(request.Page));
+                case "form-accessibility": return WorkerWire.Json(current.InspectFormAccessibility());
+                case "annotation-order": return WorkerWire.Json(current.InspectAnnotationTabOrder(request.Page, request.Format));
+                case "marked-content": return WorkerWire.Json(MarkedContentAudit.Inspect(current, request.Page));
                 case "orphan-tags": return WorkerWire.Json(DocumentAnalysis.FindOrphanTags(current));
                 case "find-tag-type": return WorkerWire.Json(DocumentAnalysis.FindTagType(current, request.Format));
                 case "findings": return WorkerWire.Bytes(DocumentAnalysis.RenderFindings(DocumentAnalysis.Validate(current)));
-                case "search-text": return WorkerWire.Bytes(SearchText(current, request.Format));
+                case "search-text": return WorkerWire.Bytes(SearchText(current, request.Format, request.Page));
                 case "report-data": return WorkerWire.Json(new ReportData {
                     Pages = current.Pages.Count, Findings = DocumentAnalysis.Validate(current).ToArray() });
                 case "privacy-text":
@@ -314,6 +331,18 @@ namespace Pagivault.Windows
                     journal.Language(change.Value);
                     continue;
                 }
+                if (change.Kind == "set-tab-order")
+                {
+                    journal.SetAnnotationTabOrder(change.Page, change.Value);
+                    continue;
+                }
+                if (change.Kind == "move-annotation-tab")
+                {
+                    if (change.Value != "before" && change.Value != "after") throw new InvalidDataException("Choose before or after.");
+                    journal.MoveAnnotationTabOrder(change.Page, ClassicPdf.Reference(change.Number, change.Generation),
+                        ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration), change.Value == "after");
+                    continue;
+                }
                 if (change.Kind == "box" || change.Kind == "note" || change.Kind == "region-replace")
                 {
                     journal.AddMarkup(change);
@@ -353,10 +382,25 @@ namespace Pagivault.Windows
                     case "cell-span": journal.CellSpan(tag, change.RowSpan, change.ColSpan); break;
                     case "cell-headers": journal.CellHeaders(tag, change.Value); break;
                     case "repair-parent-owner": journal.RepairParentOwner(tag); break;
+                    case "repair-annotation-owner": journal.RepairAnnotationOwner(tag,
+                        change.TargetNumber == 0 ? null : ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration)); break;
+                    case "repair-widget-association": journal.RepairWidgetAssociation(tag, ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration)); break;
+                    case "associate-link-annotation": case "move-link-annotation":
+                        journal.BindLinkAnnotation(tag.Reference, ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration),
+                            change.Kind == "move-link-annotation"); break;
+                    case "set-link-alt":
+                        journal.EditLinkDescription(tag.Reference, null, change.Value); break;
+                    case "set-link-description":
+                        journal.EditLinkDescription(tag.Reference, ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration), change.Value); break;
+                    case "repair-form-owner": journal.RepairFormOwner(tag,
+                        change.TargetNumber == 0 ? null : ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration), change.Mcid); break;
                     case "reparent-leaf": journal.ReparentLeaf(tag, ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration)); break;
                     case "wrap-leaf": journal.WrapLeaf(tag, change.Value); break;
                     case "unwrap-container": journal.UnwrapContainer(tag); break;
                     case "move": journal.Move(tag, change.Step); break;
+                    case "move-before": case "move-after":
+                        journal.MoveRelative(tag, ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration), change.Kind == "move-after");
+                        break;
                     default: throw new InvalidDataException("Unknown PDF worker edit.");
                 }
             }
@@ -381,7 +425,8 @@ namespace Pagivault.Windows
             {
                 Number = tag.Reference.Number, Generation = tag.Reference.Generation,
                 Type = tag.Dictionary.Get("S").Text, Role = tag.Role, Page = tag.Page, Mcid = tag.Mcid,
-                Alt = Snippet(DocumentAnalysis.Text(tag.Dictionary.Get("Alt")), 4096),
+                Alt = Snippet(tag.Role == "Link" ? document.ReadLinkDescription(tag.Dictionary.Get("Alt")) :
+                    DocumentAnalysis.Text(tag.Dictionary.Get("Alt")), 4096),
                 ActualText = Snippet(DocumentAnalysis.Text(tag.Dictionary.Get("ActualText")), 4096),
                 Dictionary = Snippet(document.Raw(tag.Dictionary), 3000),
                 TableDetails = DocumentAnalysis.TableDetails(document, tag),
@@ -397,10 +442,28 @@ namespace Pagivault.Windows
             return text == null || text.Length <= limit ? text : text.Substring(0, limit) + " …";
         }
 
-        private static string SearchText(ClassicPdf document, string term)
+        private static string SearchText(ClassicPdf document, string term, int currentPage)
         {
             if (string.IsNullOrWhiteSpace(term) || term.Length > 200)
                 throw new InvalidDataException("Enter a search term of at most 200 characters.");
+            if (document.StructureRootReference == null)
+            {
+                var untagged = new StringBuilder("Matches in supported page text (current page and up to 63 others)\r\n\r\n");
+                var order = new[] { currentPage }.Concat(Enumerable.Range(0, Math.Min(64, document.Pages.Count)));
+                bool matched = false;
+                foreach (int page in order.Where(page => page >= 0 && page < document.Pages.Count).Distinct().Take(64))
+                {
+                    string text = MarkedText.ReadUntaggedPage(document, page);
+                    if (text == null) continue;
+                    int start = text.IndexOf(term, StringComparison.OrdinalIgnoreCase);
+                    if (start < 0) continue;
+                    matched = true;
+                    untagged.Append("Page ").Append(page + 1).AppendLine();
+                    AppendSearchMatch(untagged, text, start);
+                }
+                if (!matched) untagged.AppendLine("No matches in the supported text.");
+                return untagged.ToString();
+            }
             var pages = new Dictionary<int, IDictionary<int, string>>();
             var result = new StringBuilder("Matches in supported page-scoped tagged text (first 64 referenced pages)\r\n\r\n");
             int hits = 0;
@@ -418,12 +481,17 @@ namespace Pagivault.Windows
                 int start = text.IndexOf(term, StringComparison.OrdinalIgnoreCase);
                 if (start < 0) continue;
                 result.Append("Page ").Append(tag.Page + 1).Append(" · ").AppendLine(DocumentAnalysis.ObjectLabel(tag.Reference));
-                int clipped = Math.Max(0, start - 50);
-                result.AppendLine(text.Substring(clipped, Math.Min(text.Length - clipped, 350))).AppendLine();
+                AppendSearchMatch(result, text, start);
                 if (++hits >= 250) { result.AppendLine("Stopped at the 250-match reporting limit."); break; }
             }
             if (hits == 0) result.AppendLine("No matches in the supported text.");
             return result.ToString();
+        }
+
+        private static void AppendSearchMatch(StringBuilder result, string text, int start)
+        {
+            int clipped = Math.Max(0, start - 50);
+            result.AppendLine(text.Substring(clipped, Math.Min(text.Length - clipped, 350))).AppendLine();
         }
 
         private static RegionSnapshot[] Regions(ClassicPdf pdf, WorkerRequest request)

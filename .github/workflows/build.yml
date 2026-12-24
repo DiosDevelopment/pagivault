@@ -26,15 +26,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\scripts\build-installer.ps1 -Architecture $architecture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\scripts\test-installer.ps1 -Architecture $architecture -Package "dist\Pagivault-1.2.0-Windows-$architecture.msi" -OutputDirectory artifacts\windows-installer
+          & .\scripts\test-installer.ps1 -Architecture $architecture -Package "dist\Pagivault-1.3.0-Windows-$architecture.msi" -OutputDirectory artifacts\windows-installer
       - uses: actions/upload-artifact@v4
         with:
           name: pagivault-standalone-windows-${{ matrix.architecture }}
           path: |
             dist/Pagivault-Windows-${{ matrix.architecture }}.zip
             dist/Pagivault-Windows-${{ matrix.architecture }}.zip.sha256
-            dist/Pagivault-1.2.0-Windows-${{ matrix.architecture }}.msi
-            dist/Pagivault-1.2.0-Windows-${{ matrix.architecture }}.msi.sha256
+            dist/Pagivault-1.3.0-Windows-${{ matrix.architecture }}.msi
+            dist/Pagivault-1.3.0-Windows-${{ matrix.architecture }}.msi.sha256
             artifacts/windows-regression/
             artifacts/windows-production/
 

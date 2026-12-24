@@ -37,8 +37,10 @@ if (!$Console) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $copy = Join-Path $outDir 'LICENSE.txt'
     Copy-Item $license $copy -Force
+    $notices = Join-Path $outDir 'FONT_DATA_NOTICES.txt'
+    Copy-Item -LiteralPath (Join-Path $root 'FONT_DATA_NOTICES.txt') -Destination $notices -Force
     $package = Join-Path $packageDirectory "Pagivault-Windows-$Architecture.zip"
-    Compress-Archive -LiteralPath @($output, $cli, $copy) -DestinationPath $package -Force
+    Compress-Archive -LiteralPath @($output, $cli, $copy, $notices) -DestinationPath $package -Force
     $checksum = Get-FileHash -LiteralPath $package -Algorithm SHA256
     [IO.File]::WriteAllText("$package.sha256", $checksum.Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($package) + "`n",
         [Text.Encoding]::ASCII)

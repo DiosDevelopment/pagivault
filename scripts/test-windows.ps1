@@ -32,6 +32,53 @@ function Invoke-JsonCommand([int]$ExpectedExit, [string[]]$Arguments) {
     ($response -join "`n") | ConvertFrom-Json
 }
 
+$autoTagSource = Join-Path $output 'auto-tag-source.pdf'
+$autoTagTarget = Join-Path $output 'auto-tag-cli.pdf'
+$autoTagRefused = Join-Path $output 'auto-tag-cli-refused.pdf'
+$autoTagBefore = (Get-FileHash -LiteralPath $autoTagSource).Hash
+$autoTagReview = Invoke-JsonCommand 0 @('auto-tag-preview', $autoTagSource)
+$autoTagSave = Invoke-JsonCommand 0 @('auto-tag', $autoTagSource, $autoTagTarget, $autoTagReview.Approval)
+$autoTagRejected = Invoke-JsonCommand 1 @('auto-tag-preview', (Join-Path $output 'auto-tag-uncertain.pdf'))
+if (!$autoTagReview.CanApply -or $autoTagReview.Pages[0].Blocks[0].Role -ne 'H1' -or
+    $autoTagSave.status -ne 'verified' -or $autoTagRejected.CanApply -or $autoTagRejected.Approval -or
+    (Get-FileHash -LiteralPath $autoTagSource).Hash -ne $autoTagBefore -or
+    (Get-FileHash -LiteralPath $autoTagTarget).Hash -ne (Get-FileHash -LiteralPath (Join-Path $output 'auto-tag-verified.pdf')).Hash) {
+    throw 'CLI auto-tag preview and verified save did not match the tested proposal.'
+}
+$savedTagHash = (Get-FileHash -LiteralPath $autoTagTarget).Hash
+$ErrorActionPreference = 'Continue'
+try {
+    & $exe auto-tag $autoTagSource $autoTagRefused 'unapproved' 2>$null
+    if ($LASTEXITCODE -ne 2 -or (Test-Path -LiteralPath $autoTagRefused)) { throw 'Unapproved auto-tag output was published.' }
+    & $exe auto-tag $autoTagSource $autoTagTarget $autoTagReview.Approval 2>$null
+    if ($LASTEXITCODE -ne 2 -or (Get-FileHash -LiteralPath $autoTagTarget).Hash -ne $savedTagHash) {
+        throw 'Auto-tag overwrote an existing file.'
+    }
+} finally { $ErrorActionPreference = 'Stop' }
+
+if ($Ocr) {
+    $scanSource = Join-Path $output 'scanned-edit-source.pdf'
+    $scanHash = (Get-FileHash -LiteralPath $scanSource).Hash
+    $searchableScan = Join-Path $output 'searchable-cli.pdf'
+    $searchableText = Join-Path $output 'searchable-cli.txt'
+    $searchableSave = Invoke-JsonCommand 0 @('searchable-ocr', $scanSource, $searchableScan, '--page', '1')
+    $null = Invoke-JsonCommand 0 @('export', $searchableScan, $searchableText)
+    $extracted = Get-Content -LiteralPath $searchableText -Raw
+    if ($searchableSave.status -ne 'verified' -or [regex]::Matches($extracted, 'SCANNED ENGLISH TEXT').Count -ne 1 -or
+        (Get-FileHash -LiteralPath $scanSource).Hash -ne $scanHash) {
+        throw 'CLI searchable OCR did not preserve its source or add text to only the requested page.'
+    }
+    $written = (Get-FileHash -LiteralPath $searchableScan).Hash
+    $refused = Join-Path $output 'searchable-refused.pdf'
+    $null = Invoke-JsonCommand 2 @('searchable-ocr', (Join-Path $output 'mixed-text-source.pdf'), $refused)
+    $null = Invoke-JsonCommand 2 @('searchable-ocr', $searchableScan, $refused, '--page', '1')
+    $null = Invoke-JsonCommand 2 @('searchable-ocr', $scanSource, $refused, '--page', '3')
+    $null = Invoke-JsonCommand 2 @('searchable-ocr', $scanSource, $searchableScan)
+    if ((Test-Path -LiteralPath $refused) -or (Get-FileHash -LiteralPath $searchableScan).Hash -ne $written) {
+        throw 'Searchable OCR published an invalid result or overwrote an existing output.'
+    }
+}
+
 $original = Join-Path $output 'classic\original.pdf'
 $edited = Join-Path $output 'classic\edited.pdf'
 $complex = Join-Path $output 'tagged-table-caption.pdf'
@@ -39,6 +86,28 @@ $modern = Join-Path $output 'modern-edited.pdf'
 $broken = Join-Path $output 'missing-eof.pdf'
 $linearized = Join-Path $root 'tests\fixtures\linearized-xref.pdf'
 $linearizedEdit = Join-Path $output 'linearized-edited.pdf'
+$reorderCopy = Join-Path $output 'tag-reordered.pdf'
+$reorderRestored = Join-Path $output 'tag-order-restored.pdf'
+$reorderHash = (Get-FileHash -LiteralPath $complex).Hash
+$movedOrder = Invoke-JsonCommand 0 @('move-tag', $complex, $reorderCopy, '8', 'after', '13')
+$movedStructure = Invoke-JsonCommand 0 @('structure', $reorderCopy)
+$movedDiff = Invoke-JsonCommand 1 @('diff', $complex, $reorderCopy, '--visual')
+$movedOwners = Invoke-JsonCommand 0 @('parent-tree', $reorderCopy, '1')
+$originalOwners = Invoke-JsonCommand 0 @('parent-tree', $complex, '1')
+$null = Invoke-JsonCommand 0 @('move-tag', $reorderCopy, $reorderRestored, '8', 'before', '9')
+$restoredStructure = Invoke-JsonCommand 0 @('structure', $reorderRestored)
+if ($movedOrder.status -ne 'verified' -or ($movedStructure.children.identifier -join ',') -ne '9 0 R,12 0 R,13 0 R,8 0 R' -or
+    ($restoredStructure.children.identifier -join ',') -ne '8 0 R,9 0 R,12 0 R,13 0 R' -or
+    ($movedOwners | ConvertTo-Json -Depth 12) -ne ($originalOwners | ConvertTo-Json -Depth 12) -or
+    !$movedDiff.visualEvaluated -or $movedDiff.changedPageRasters.Count -ne 0 -or
+    (Get-FileHash -LiteralPath $complex).Hash -ne $reorderHash) {
+    throw 'Relative tag reordering changed the source, page raster or marked-content owners, or saved the wrong order.'
+}
+$reorderBlocked = Join-Path $output 'tag-order-rejected.pdf'
+$null = Invoke-JsonCommand 2 @('move-tag', $complex, $reorderBlocked, '8', 'after', '15')
+$null = Invoke-JsonCommand 2 @('move-tag', $complex, $reorderBlocked, '8', 'before', '9')
+$null = Invoke-JsonCommand 2 @('move-tag', $complex, $reorderBlocked, '8', 'after', '13', '0', '1')
+if (Test-Path -LiteralPath $reorderBlocked) { throw 'An invalid relative tag move published a PDF.' }
 $linearizedInspection = Invoke-JsonCommand 0 @('inspect', $linearized)
 $authoredType = @(Invoke-JsonCommand 0 @('find-tag-type', $original, '/diagram'))
 $mappedRole = @(Invoke-JsonCommand 0 @('find-tag-type', $original, 'Figure'))
@@ -50,6 +119,373 @@ if ($authoredType.Count -ne 1 -or $mappedRole.Count -ne 1 -or
 $noParentTree = Invoke-JsonCommand 0 @('parent-tree', $linearized, '1')
 $parentTree = Invoke-JsonCommand 0 @('parent-tree', $complex, '1')
 $wrongTree = Invoke-JsonCommand 0 @('parent-tree', (Join-Path $output 'parent-tree-mismatches.pdf'), '1')
+$markedScopes = Invoke-JsonCommand 1 @('marked-content', (Join-Path $output 'marked-content-scopes.pdf'), '1')
+$markedClean = Invoke-JsonCommand 0 @('marked-content', (Join-Path $output 'marked-content-clean.pdf'), '1')
+$markedIncomplete = Invoke-JsonCommand 1 @('marked-content', (Join-Path $output 'marked-content-incomplete.pdf'), '1')
+$formOwners = Invoke-JsonCommand 0 @('form-owners', (Join-Path $output 'form-owners-clean.pdf'), '1')
+$sharedFormKey = Invoke-JsonCommand 1 @('form-owners', (Join-Path $output 'form-owners-shared-key.pdf'), '1')
+$formMismatches = Invoke-JsonCommand 1 @('form-owners', (Join-Path $output 'form-owners-mismatches.pdf'), '1')
+$formRows = $formMismatches.Forms[0].Associations
+$annClean = Invoke-JsonCommand 0 @('annotation-owners', (Join-Path $output 'annotation-owners-clean.pdf'), '1')
+$annInferred = Invoke-JsonCommand 0 @('annotation-owners', (Join-Path $output 'annotation-owners-inferred.pdf'), '1')
+$annShared = Invoke-JsonCommand 1 @('annotation-owners', (Join-Path $output 'annotation-owners-shared.pdf'), '1')
+$annMissingState = Invoke-JsonCommand 1 @('annotation-owners', (Join-Path $output 'annotation-owners-missing-state.pdf'), '1')
+$annBad = Invoke-JsonCommand 1 @('annotation-owners', (Join-Path $output 'annotation-owners-mismatches.pdf'), '1')
+foreach ($mode in 'null','null-kids','missing','branched','branched-allocate','allocate','two-claims') {
+    $source = Join-Path $output "annotation-repair-$mode.pdf"
+    $saved = Join-Path $output "annotation-repaired-$mode.pdf"
+    $before = (Get-FileHash -LiteralPath $source).Hash
+    $command = @('repair-annotation-owner',$source,$saved,'30:0')
+    if ($mode -eq 'two-claims') { $command += '38:0' }
+    $null = Invoke-JsonCommand 0 $command
+    $check = Invoke-JsonCommand $(if ($mode -eq 'two-claims') { 1 } else { 0 }) @('annotation-owners',$saved,'1')
+    $object = if ($mode -eq 'two-claims') { '38 0 R' } else { '19 0 R' }
+    $key = if ($mode -in @('allocate','branched-allocate','two-claims')) { 10 } else { 8 }
+    $repaired = @($check.Annotations | Where-Object Object -eq $object)[0]
+    $visual = Invoke-JsonCommand 0 @('diff',$source,$saved,'--visual')
+    if (!$check.Complete -or $repaired.ParentKey -ne $key -or $repaired.Status -ne 'tagged' -or
+        $repaired.ObjectOwner.MappedOwner -ne '30 0 R' -or !$visual.visualEvaluated -or $visual.changedPageRasters.Count -ne 0 -or
+        (Get-FileHash -LiteralPath $source).Hash -ne $before) { throw "Annotation repair changed the source, target or page appearance for $mode." }
+    if ($mode -eq 'null' -and (Invoke-JsonCommand 0 @('object',$saved,'20')).syntax -notmatch '30 0 R % preserve owner comment') {
+        throw 'Annotation slot replacement changed an adjacent comment.'
+    }
+    if ($mode -eq 'branched') {
+        foreach ($id in '42','43') {
+            if ((Invoke-JsonCommand 0 @('object',$saved,$id)).syntax -notmatch '/Limits \[8 9\]') { throw 'Annotation insertion did not update its ancestor and leaf bounds.' }
+        }
+        if ((Invoke-JsonCommand 0 @('object',$saved,'41')).syntax -notmatch '/Limits \[7 7\]') { throw 'Annotation insertion changed an unrelated branch.' }
+    }
+    if ($mode -eq 'branched-allocate') {
+        if ((Invoke-JsonCommand 0 @('object',$saved,'20')).syntax -notmatch '/Limits \[7 10\]' -or
+            (Invoke-JsonCommand 0 @('object',$saved,'42')).syntax -notmatch '/Limits \[9 10\]' -or
+            (Invoke-JsonCommand 0 @('object',$saved,'43')).syntax -notmatch '/Limits \[9 10\]') { throw 'Key allocation did not propagate the bounds through its full branch.' }
+    }
+}
+$refusedAnnotation = Join-Path $output 'annotation-repair-refused.pdf'
+foreach ($mode in 'missing-kids','shared-key','two-claims') {
+    $null = Invoke-JsonCommand 2 @('repair-annotation-owner',(Join-Path $output "annotation-repair-$mode.pdf"),$refusedAnnotation,'30')
+    if (Test-Path -LiteralPath $refusedAnnotation) { throw 'An unverified annotation repair was published.' }
+}
+$null = Invoke-JsonCommand 2 @('repair-annotation-owner',(Join-Path $output 'annotation-owners-clean.pdf'),$refusedAnnotation,'30')
+if (Test-Path -LiteralPath $refusedAnnotation) { throw 'Annotation repair overwrote an existing owner.' }
+$annBudget = Invoke-JsonCommand 1 @('annotation-owners', (Join-Path $output 'annotation-owners-budget.pdf'), '1')
+$linkSource = Join-Path $output 'link-binding.pdf'
+$linked = Join-Path $output 'link-bound.pdf'
+$movedLink = Join-Path $output 'link-moved.pdf'
+$linkHash = (Get-FileHash -LiteralPath $linkSource).Hash
+$null = Invoke-JsonCommand 0 @('associate-link-annotation',$linkSource,$linked,'30:0','19:0')
+$null = Invoke-JsonCommand 0 @('move-link-annotation',$linked,$movedLink,'31','19')
+$linkedAudit = Invoke-JsonCommand 0 @('annotation-owners',$linked,'1')
+$movedAudit = Invoke-JsonCommand 0 @('annotation-owners',$movedLink,'1')
+$linkTree = Invoke-JsonCommand 0 @('parent-tree',$movedLink,'1')
+$linkDiff = Invoke-JsonCommand 0 @('diff',$linkSource,$movedLink,'--visual')
+$originalLink = Invoke-JsonCommand 0 @('object',$linkSource,'19')
+$afterLink = Invoke-JsonCommand 0 @('object',$movedLink,'19')
+if ($linkedAudit.Annotations[0].ObjectOwner.MappedOwner -ne '30 0 R' -or $movedAudit.Annotations[0].ObjectOwner.MappedOwner -ne '31 0 R' -or
+    $movedAudit.Annotations[0].ParentKey -ne $linkedAudit.Annotations[0].ParentKey -or
+    ($linkTree.Associations.MappedOwner -join ',') -ne '30 0 R,31 0 R' -or ($linkTree.Associations.Status -join ',') -ne 'matched,matched' -or
+    !$linkDiff.visualEvaluated -or $linkDiff.changedPageRasters.Count -ne 0 -or (Get-FileHash -LiteralPath $linkSource).Hash -ne $linkHash -or
+    ($afterLink.syntax -replace '\s*/StructParent\s+\d+\s*(?=>>)', ' ') -cne $originalLink.syntax) { throw 'Link association or transfer changed the destination, page MCIDs, original or appearance.' }
+foreach ($mode in 'dest','no-parent-tree') {
+    $other = Join-Path $output "link-binding-$mode.pdf"
+    $bound = Join-Path $output "link-bound-$mode.pdf"
+    $null = Invoke-JsonCommand 0 @('associate-link-annotation',$other,$bound,'30','19')
+    $audit = Invoke-JsonCommand 0 @('annotation-owners',$bound,'1')
+    $saved = Invoke-JsonCommand 0 @('object',$bound,'19')
+    if ($audit.Annotations[0].ObjectOwner.MappedOwner -ne '30 0 R' -or !$saved.syntax.Contains('/Dest [3 0 R /Fit]') -or
+        ($mode -eq 'no-parent-tree' -and $audit.Annotations[0].ParentKey -ne 0)) { throw "Link binding failed for $mode." }
+}
+$refusedLink = Join-Path $output 'link-binding-refused.pdf'
+$null = Invoke-JsonCommand 2 @('associate-link-annotation',$linked,$refusedLink,'31','19')
+$null = Invoke-JsonCommand 2 @('move-link-annotation',$linkSource,$refusedLink,'31','19')
+$null = Invoke-JsonCommand 2 @('move-link-annotation',$linked,$refusedLink,'30','19')
+$null = Invoke-JsonCommand 2 @('associate-link-annotation',$linkSource,$refusedLink,'7','19')
+$null = Invoke-JsonCommand 2 @('associate-link-annotation',$linkSource,$refusedLink,'30','19:1')
+$null = Invoke-JsonCommand 2 @('associate-link-annotation',(Join-Path $output 'link-binding-other-page.pdf'),$refusedLink,'31','19')
+$null = Invoke-JsonCommand 2 @('associate-link-annotation',(Join-Path $output 'link-binding-orphan-mcid.pdf'),$refusedLink,'30','19')
+if (Test-Path -LiteralPath $refusedLink) { throw 'A refused link edit wrote an output.' }
+$describedLink = Join-Path $output 'link-described.pdf'
+$alternateLink = Join-Path $output 'link-alternate.pdf'
+$describedDest = Join-Path $output 'link-dest-described.pdf'
+$boundDest = Join-Path $output 'link-bound-dest.pdf'
+$linkDescription = 'Download r' + [char]0xE9 + 'sum' + [char]0xE9 + ' (PDF) '
+$linkDescription += [char]::ConvertFromUtf32(0x1F4C4)
+$boundHash = (Get-FileHash -LiteralPath $movedLink).Hash
+$null = Invoke-JsonCommand 0 @('set-link-alt',$movedLink,$alternateLink,'31:0','Open the documentation')
+$null = Invoke-JsonCommand 0 @('set-link-description',$alternateLink,$describedLink,'31','19:0',$linkDescription)
+$null = Invoke-JsonCommand 0 @('set-link-description',$boundDest,$describedDest,'30','19','Go to the first page')
+$altTag = Invoke-JsonCommand 0 @('object',$alternateLink,'31')
+$oldTag = Invoke-JsonCommand 0 @('object',$movedLink,'31')
+$savedTag = Invoke-JsonCommand 0 @('object',$describedLink,'31')
+$altClip = Invoke-JsonCommand 0 @('object',$alternateLink,'19')
+$contentsClip = Invoke-JsonCommand 0 @('object',$describedLink,'19')
+$destClip = Invoke-JsonCommand 0 @('object',$describedDest,'19')
+$oldDestClip = Invoke-JsonCommand 0 @('object',$boundDest,'19')
+$descriptionReport = Invoke-JsonCommand 0 @('annotation-owners',$describedLink,'1')
+$pairedDiff = Invoke-JsonCommand 1 @('diff',$movedLink,$describedLink,'--visual')
+if (!$altTag.syntax.Contains('/Alt <FEFF004F0070') -or $savedTag.syntax -cne $altTag.syntax -or
+    ($altTag.syntax -replace '\s*/Alt\s+<[^>]+>\s*(?=>>$)', ' ') -cne ($oldTag.syntax -replace '\s+(?=>>$)', ' ') -or
+    $altClip.syntax -cne $afterLink.syntax -or
+    ($contentsClip.syntax -replace '/Contents\s+<[^>]+>\s*', '/Contents (Fixture link) ') -cne
+        ($afterLink.syntax -replace '/Contents\s+\(Fixture link\)\s*', '/Contents (Fixture link) ') -or
+    ($destClip.syntax -replace '\s*/Contents\s+<[^>]+>\s*(?=>>$)', ' ') -cne ($oldDestClip.syntax -replace '\s+(?=>>$)', ' ') -or
+    $descriptionReport.Annotations[0].Description -cne $linkDescription -or
+    $descriptionReport.Annotations[0].ObjectOwner.MappedOwner -ne '31 0 R' -or
+    !$pairedDiff.visualEvaluated -or $pairedDiff.changedPageRasters.Count -ne 0 -or
+    (Get-FileHash -LiteralPath $movedLink).Hash -ne $boundHash) { throw 'Editing link text changed an unrelated property, failed Unicode round-trip, or altered the page.' }
+$badDescription = Join-Path $output 'link-description-malformed.pdf'
+$badDescriptionBound = Join-Path $output 'link-description-malformed-bound.pdf'
+$null = Invoke-JsonCommand 0 @('associate-link-annotation',$badDescription,$badDescriptionBound,'30','19')
+$null = Invoke-JsonCommand 2 @('set-link-description',$badDescriptionBound,$refusedLink,'30','19','Replacement')
+$null = Invoke-JsonCommand 2 @('set-link-alt',$badDescriptionBound,$refusedLink,'30','Replacement')
+$null = Invoke-JsonCommand 2 @('set-link-description',$linkSource,$refusedLink,'30','19','Unowned')
+$null = Invoke-JsonCommand 2 @('set-link-description',$movedLink,$refusedLink,'30','19','Wrong owner')
+$null = Invoke-JsonCommand 2 @('set-link-description',$movedLink,$refusedLink,'31','19:1','Wrong generation')
+$null = Invoke-JsonCommand 2 @('set-link-alt',$movedLink,$refusedLink,'7','Wrong tag')
+$null = Invoke-JsonCommand 2 @('set-link-alt',$movedLink,$refusedLink,'31','  ')
+$null = Invoke-JsonCommand 2 @('set-link-alt',$movedLink,$refusedLink,'31',('x' * 4097))
+$null = Invoke-JsonCommand 2 @('set-link-description',$movedLink,$describedLink,'31','19','Collision')
+if (Test-Path -LiteralPath $refusedLink) { throw 'A refused link description edit wrote an output.' }
+$afterCollision = Invoke-JsonCommand 0 @('annotation-owners',$describedLink,'1')
+if ($afterCollision.Annotations[0].Description -cne $linkDescription) { throw 'A link description edit overwrote an existing output.' }
+$sharedDescription = Join-Path $output 'link-description-shared.pdf'
+$sharedBound = Join-Path $output 'link-description-shared-bound.pdf'
+$sharedEdited = Join-Path $output 'link-description-shared-edited.pdf'
+$null = Invoke-JsonCommand 0 @('associate-link-annotation',$sharedDescription,$sharedBound,'30','19')
+$sharedBefore = Invoke-JsonCommand 0 @('annotation-owners',$sharedBound,'1')
+$null = Invoke-JsonCommand 0 @('set-link-description',$sharedBound,$sharedEdited,'30','19','New annotation label')
+$sharedAfter = Invoke-JsonCommand 0 @('annotation-owners',$sharedEdited,'1')
+$sharedTag = Invoke-JsonCommand 0 @('object',$sharedEdited,'30')
+$sharedString = Invoke-JsonCommand 0 @('object',$sharedEdited,'44')
+if ($sharedBefore.Annotations[0].Description -cne 'Shared link label' -or $sharedAfter.Annotations[0].Description -cne 'New annotation label' -or
+    !$sharedTag.syntax.Contains('/Alt 44 0 R') -or $sharedString.syntax -cne '(Shared link label)') { throw 'Editing an indirect link description changed its shared string.' }
+$linkReviewSource = Join-Path $output 'link-review.pdf'
+$linkReviewHash = (Get-FileHash -LiteralPath $linkReviewSource).Hash
+$linkReview = Invoke-JsonCommand 1 @('validate',$linkReviewSource)
+$labelFindings = @($linkReview.findings | Where-Object Rule -eq 'PV-LINK-TEXT')
+$destinationFindings = @($linkReview.findings | Where-Object Rule -eq 'PV-LINK-DESTINATION')
+$wrongDestinations = @($destinationFindings | Where-Object Level -eq 'Review')
+$manualDestinations = @($destinationFindings | Where-Object Level -eq 'Manual')
+if (($labelFindings.Object -join ',') -ne '30 0 R,31 0 R,37 0 R,38 0 R,32 0 R,33 0 R,34 0 R' -or
+    @($labelFindings | Where-Object { $_.Level -ne 'Manual' -or $_.Page -ne 1 }).Count -ne 0 -or
+    !$labelFindings[0].Evidence.Contains('Click here') -or !$labelFindings[1].Evidence.Contains('Read more') -or
+    !$labelFindings[2].Evidence.Contains('could not be recovered') -or !$labelFindings[3].Evidence.Contains('address') -or
+    @($labelFindings | Where-Object Evidence -like '*different recorded destinations*').Count -ne 3) {
+    throw 'Link text review lost a label, verified owner or annotation-page association.'
+}
+if (($wrongDestinations.Object -join ',') -ne '70 0 R,71 0 R,72 0 R,73 0 R,74 0 R,77 0 R,79 0 R,82 0 R,91 0 R,92 0 R,93 0 R' -or
+    ($manualDestinations.Object -join ',') -ne '75 0 R,76 0 R,78 0 R,80 0 R,81 0 R,83 0 R,84 0 R,90 0 R' -or
+    @($destinationFindings | Where-Object Page -ne 1).Count -ne 0 -or
+    !($destinationFindings | Where-Object Object -eq '80 0 R').Evidence.Contains('additional action chain') -or
+    !($destinationFindings | Where-Object Object -eq '92 0 R').Evidence.Contains('cyclic') -or
+    ($linkReview.findings.Evidence -join ' ') -match 'fixture-secret|inert-script-fixture|example\.invalid') {
+    throw 'Offline link validation misclassified an explicit target, named destination, remote target, URI or action.'
+}
+$cyclicLinkReview = Invoke-JsonCommand 1 @('validate',(Join-Path $output 'link-review-cyclic-names.pdf'))
+if (@($cyclicLinkReview.findings | Where-Object { $_.Rule -eq 'PV-LINK-DESTINATION' -and $_.Object -eq '62 0 R' -and $_.Evidence -like '*name tree*' }).Count -ne 1 -or
+    @($cyclicLinkReview.findings | Where-Object { $_.Rule -eq 'PV-LINK-DESTINATION' -and $_.Object -eq '64 0 R' }).Count -ne 0) {
+    throw 'A cyclic destination name tree affected independent legacy destinations or went unreported.'
+}
+$cleanLinkReview = Join-Path $output 'link-review-clean.pdf'
+$null = Invoke-JsonCommand 0 @('validate',$cleanLinkReview)
+$updatedLinkReview = Join-Path $output 'link-review-updated.pdf'
+$null = Invoke-JsonCommand 0 @('set-link-alt',$cleanLinkReview,$updatedLinkReview,'30','Product installation guide')
+$linkDelta = Invoke-JsonCommand 0 @('compare-findings',$cleanLinkReview,$updatedLinkReview)
+if ($linkDelta.Resolved.Count -ne 1 -or $linkDelta.Resolved[0].Rule -ne 'PV-LINK-TEXT' -or
+    $linkDelta.Resolved[0].Object -ne '30 0 R' -or $linkDelta.Introduced.Count -ne 0) {
+    throw 'Improving link text did not resolve its original manual finding.'
+}
+$linkPolicy = Join-Path $output 'link-review-policy.json'
+[IO.File]::WriteAllText($linkPolicy, '{"schemaVersion":1,"name":"Link review","rules":[{"rule":"PV-LINK-TEXT","exclude":true,"reason":"Manual review is tracked separately."},{"rule":"PV-LINK-DESTINATION","severity":"warning"}]}')
+$linkPolicyResult = Invoke-JsonCommand 0 @('validate-profile',$linkReviewSource,$linkPolicy)
+$linkHtml = Join-Path $output 'link-review.html'
+& $exe validate $linkReviewSource --output $linkHtml
+if ($LASTEXITCODE -ne 1 -or $linkPolicyResult.RuleSetVersion -ne '2' -or $linkPolicyResult.Excluded.Count -ne $labelFindings.Count -or
+    @($linkPolicyResult.Findings | Where-Object { $_.Finding.Rule -eq 'PV-LINK-DESTINATION' -and $_.Severity -eq 'warning' }).Count -ne $wrongDestinations.Count -or
+    !((Get-Content -LiteralPath $linkHtml -Raw).Contains('PV-LINK-TEXT')) -or
+    (Get-FileHash -LiteralPath $linkReviewSource).Hash -ne $linkReviewHash) {
+    throw 'Link findings lost profile, HTML reporting, or original PDF integrity.'
+}
+$tabSource = Join-Path $output 'tab-order.pdf'
+$tabHash = (Get-FileHash -LiteralPath $tabSource).Hash
+$tabRows = Invoke-JsonCommand 0 @('annotation-order',$tabSource,'1')
+$tabCols = Invoke-JsonCommand 0 @('annotation-order',$tabSource,'1','C')
+$tabRotated = Invoke-JsonCommand 0 @('annotation-order',(Join-Path $output 'tab-order-rotated.pdf'),'1')
+$tabMissing = Invoke-JsonCommand 1 @('annotation-order',(Join-Path $output 'tab-order-missing-owner.pdf'),'1')
+$tabLegacy = Invoke-JsonCommand 1 @('annotation-order',(Join-Path $output 'tab-order-legacy.pdf'),'1')
+$tabDuplicate = Invoke-JsonCommand 1 @('annotation-order',(Join-Path $output 'tab-order-duplicate.pdf'),'1')
+if ($tabRows.Version -ne '1.7' -or $tabRows.Mode -ne 'R' -or $tabRows.OrderSource -ne 'geometry-preview' -or
+    ($tabRows.EffectiveOrder -join ',') -ne '60 0 R,61 0 R,62 0 R,63 0 R' -or
+    ($tabRows.AnnotationArray.Object -join ',') -ne '61 0 R,64 0 R,60 0 R,63 0 R,62 0 R' -or
+    (!$tabRows.AnnotationArray[1].SupportingPopup) -or !$tabRows.StructureComplete -or
+    ($tabRows.StructureOrder -join ',') -ne '60 0 R,62 0 R,61 0 R,63 0 R' -or
+    ($tabCols.EffectiveOrder -join ',') -ne '60 0 R,62 0 R,61 0 R,63 0 R' -or
+    $tabRotated.Direction -ne 'R2L' -or $tabRotated.Rotation -ne 90 -or ($tabRotated.EffectiveOrder -join ',') -ne '60 0 R,61 0 R,62 0 R,63 0 R' -or
+    $tabMissing.OrderKnown -or $tabMissing.StructureComplete -or ($tabMissing.StructureOrder -join ',') -ne '60 0 R,61 0 R,63 0 R' -or
+    $tabLegacy.AllowedModes.Count -ne 0 -or $tabDuplicate.MembershipComplete) {
+    throw 'Annotation-order inspection lost a rotation, direction, nested OBJR, popup, or membership constraint.'
+}
+$structuredTabs = Join-Path $output 'tab-order-structured.pdf'
+$overrideTabs = Join-Path $output 'tab-order-override-edited.pdf'
+$null = Invoke-JsonCommand 0 @('set-tab-order',$tabSource,$structuredTabs,'1','S')
+$null = Invoke-JsonCommand 0 @('set-tab-order',(Join-Path $output 'tab-order-override.pdf'),$overrideTabs,'1','S')
+$tabReopened = Invoke-JsonCommand 0 @('annotation-order',$structuredTabs,'1')
+$tabOverride = Invoke-JsonCommand 0 @('annotation-order',$overrideTabs,'1')
+$tabPage = Invoke-JsonCommand 0 @('object',$structuredTabs,'3')
+if ($tabReopened.OrderSource -ne 'structure' -or ($tabReopened.EffectiveOrder -join ',') -ne '60 0 R,62 0 R,61 0 R,63 0 R' -or
+    $tabOverride.Version -ne '1.7' -or $tabOverride.Mode -ne 'S' -or !$tabPage.syntax.Contains('/Annots 50 0 R') -or
+    (Get-FileHash -LiteralPath $tabSource).Hash -ne $tabHash) { throw 'Structure order did not reopen with the original annotation array or effective version.' }
+$tabTwo = Join-Path $output 'tab-order-pdf2.pdf'
+$arrayTabs = Join-Path $output 'tab-order-array.pdf'
+$widgetTabs = Join-Path $output 'tab-order-widgets.pdf'
+$movedTabs = Join-Path $output 'tab-order-widgets-moved.pdf'
+$null = Invoke-JsonCommand 0 @('set-tab-order',$tabTwo,$arrayTabs,'1','A')
+$null = Invoke-JsonCommand 0 @('set-tab-order',$tabTwo,$widgetTabs,'1','W')
+$null = Invoke-JsonCommand 0 @('move-annotation-tab',$widgetTabs,$movedTabs,'1','60:0','before','61')
+$arrayReopened = Invoke-JsonCommand 0 @('annotation-order',$arrayTabs,'1')
+$widgetReopened = Invoke-JsonCommand 0 @('annotation-order',$widgetTabs,'1')
+$movedReopened = Invoke-JsonCommand 0 @('annotation-order',$movedTabs,'1')
+$beforeWidget = Invoke-JsonCommand 0 @('object',$tabTwo,'62')
+$afterWidget = Invoke-JsonCommand 0 @('object',$movedTabs,'62')
+$beforeCatalog = Invoke-JsonCommand 0 @('object',$tabTwo,'1')
+$afterCatalog = Invoke-JsonCommand 0 @('object',$movedTabs,'1')
+$tabVisual = & $exe diff $tabTwo $movedTabs --visual | ConvertFrom-Json
+if ($LASTEXITCODE -notin 0,1 -or !$tabVisual.visualEvaluated -or $tabVisual.changedPageRasters.Count -ne 0 -or
+    $arrayReopened.Version -ne '2.0' -or ($arrayReopened.EffectiveOrder -join ',') -ne '61 0 R,60 0 R,63 0 R,62 0 R' -or
+    ($widgetReopened.EffectiveOrder -join ',') -ne '62 0 R,61 0 R,60 0 R,63 0 R' -or
+    ($movedReopened.EffectiveOrder -join ',') -ne '62 0 R,60 0 R,61 0 R,63 0 R' -or
+    $beforeWidget.syntax -cne $afterWidget.syntax -or $beforeCatalog.syntax -cne $afterCatalog.syntax) {
+    throw 'PDF 2.0 tab-order edits changed the form, appearance, or widget sequence.'
+}
+$tabRefused = Join-Path $output 'tab-order-refused.pdf'
+foreach ($badTab in 'tab-order-missing-owner.pdf','tab-order-legacy.pdf','tab-order-duplicate.pdf','tab-order-xfa.pdf','tab-order-signed.pdf') {
+    $null = Invoke-JsonCommand 2 @('set-tab-order',(Join-Path $output $badTab),$tabRefused,'1','S')
+}
+$null = Invoke-JsonCommand 2 @('set-tab-order',$tabSource,$tabRefused,'1','A')
+$null = Invoke-JsonCommand 2 @('move-annotation-tab',$widgetTabs,$tabRefused,'1','60','before','62')
+$null = Invoke-JsonCommand 2 @('move-annotation-tab',$arrayTabs,$tabRefused,'1','64','after','60')
+$null = Invoke-JsonCommand 2 @('set-link-alt',$tabTwo,$tabRefused,'30','Other edits require their own PDF 2.0 gate')
+$overlappingTabs = Join-Path $output 'tab-order-overlap.pdf'
+$overlappingDiff = Invoke-JsonCommand 1 @('diff',$overlappingTabs,(Join-Path $output 'tab-order-overlap-reversed.pdf'),'--visual')
+if (!$overlappingDiff.visualEvaluated -or ($overlappingDiff.changedPageRasters -join ',') -ne '1') {
+    throw 'The overlap fixture did not expose an annotation painting order change.'
+}
+$null = Invoke-JsonCommand 2 @('move-annotation-tab',$overlappingTabs,$tabRefused,'1','71','before','70')
+if (Test-Path -LiteralPath $tabRefused) { throw 'A refused tab-order or out-of-scope edit wrote an output.' }
+$accessible = Join-Path $output 'accessible-form.pdf'
+$accessibleHash = (Get-FileHash -LiteralPath $accessible).Hash
+$formAccess = Invoke-JsonCommand 1 @('form-accessibility',$accessible)
+$nameField = $formAccess.Fields[0]
+$sendWidget = $formAccess.Fields[2].Widgets[0]
+$internalField = $formAccess.Fields[3].Widgets[0]
+$expectedTooltip = 'Nom' + [char]0xE9
+if (!$formAccess.Complete -or !$formAccess.HasAcroForm -or $nameField.QualifiedName -ne 'Customer.Name' -or
+    $nameField.Tooltip -cne $expectedTooltip -or $nameField.MappingName -ne 'export_name' -or $nameField.TypeSource -ne '14 0 R' -or
+    ($nameField.Widgets.StructureStatus -join ',') -ne 'matched,no-claim' -or $formAccess.Fields[1].Tooltip -or
+    $sendWidget.Label -ne 'Send request' -or $sendWidget.LabelSource -ne 'MK/CA' -or $sendWidget.Description -ne 'Button description' -or
+    $formAccess.Fields[2].Tooltip -ne 'Action help' -or $sendWidget.StructureStatus -ne 'missing-owner' -or
+    $internalField.Label -or $internalField.StructureDescription -ne 'Tagged field description' -or
+    $formAccess.UnassociatedWidgets[0].Object -ne '64 0 R' -or
+    ($formAccess | ConvertTo-Json -Depth 12) -match 'PRIVATE ENTRY|PRIVATE ACTION') {
+    throw 'Form inspection lost label provenance, widget associations, inheritance or privacy.'
+}
+$cyclicField = Invoke-JsonCommand 1 @('form-accessibility',(Join-Path $output 'accessible-form-cycle.pdf'))
+$duplicateField = Invoke-JsonCommand 1 @('form-accessibility',(Join-Path $output 'accessible-form-duplicate.pdf'))
+$xfaField = Invoke-JsonCommand 1 @('form-accessibility',(Join-Path $output 'tab-order-xfa.pdf'))
+if ($cyclicField.Complete -or !($cyclicField.Notes -join ' ').Contains('cyclic') -or
+    @($duplicateField.Fields | Where-Object DuplicateName).Count -ne 2 -or !$xfaField.HasXfa -or $xfaField.Complete) {
+    throw 'A form inventory cycle, duplicate field identifier or XFA scope went unreported.'
+}
+$attachedWidget = Join-Path $output 'accessible-form-attached.pdf'
+$repairedWidget = Join-Path $output 'accessible-form-repaired.pdf'
+$repairedIndirectWidget = Join-Path $output 'accessible-form-repaired-indirect.pdf'
+$initializedWidget = Join-Path $output 'accessible-form-initialized.pdf'
+$null = Invoke-JsonCommand 0 @('repair-widget-association',$accessible,$attachedWidget,'31:0','61:0')
+$null = Invoke-JsonCommand 0 @('repair-widget-association',$attachedWidget,$repairedWidget,'32','62')
+$null = Invoke-JsonCommand 0 @('repair-widget-association',(Join-Path $output 'accessible-form-indirect.pdf'),$repairedIndirectWidget,'32','62')
+$null = Invoke-JsonCommand 0 @('repair-widget-association',(Join-Path $output 'accessible-form-no-tree.pdf'),$initializedWidget,'31','61')
+$afterForm = Invoke-JsonCommand 1 @('form-accessibility',$repairedWidget)
+$afterIndirectForm = Invoke-JsonCommand 1 @('form-accessibility',$repairedIndirectWidget)
+$afterTree = Invoke-JsonCommand 1 @('form-accessibility',$initializedWidget)
+$beforeFieldObject = Invoke-JsonCommand 0 @('object',$accessible,'42')
+$afterFieldObject = Invoke-JsonCommand 0 @('object',$repairedWidget,'42')
+$beforeButtonObject = Invoke-JsonCommand 0 @('object',$accessible,'62')
+$afterButtonObject = Invoke-JsonCommand 0 @('object',$repairedWidget,'62')
+$formVisual = & $exe diff $accessible $repairedWidget --visual | ConvertFrom-Json
+if ($LASTEXITCODE -notin 0,1 -or !$formVisual.visualEvaluated -or $formVisual.changedPageRasters.Count -ne 0 -or
+    $afterForm.Fields[0].Widgets[1].FormTag -ne '31 0 R' -or $afterForm.Fields[0].Widgets[1].StructureStatus -ne 'matched' -or
+    $afterForm.Fields[2].Widgets[0].StructureStatus -ne 'matched' -or $afterIndirectForm.Fields[2].Widgets[0].StructureStatus -ne 'matched' -or
+    $afterTree.Fields[0].Widgets[1].StructureStatus -ne 'matched' -or $beforeFieldObject.syntax -cne $afterFieldObject.syntax -or
+    $beforeButtonObject.syntax -cne $afterButtonObject.syntax -or (Get-FileHash -LiteralPath $accessible).Hash -ne $accessibleHash) {
+    throw 'Widget repair lost ownership, changed form data, or altered appearance.'
+}
+$widgetRefused = Join-Path $output 'accessible-form-refused.pdf'
+$null = Invoke-JsonCommand 2 @('repair-widget-association',$accessible,$widgetRefused,'31','64')
+$null = Invoke-JsonCommand 2 @('repair-widget-association',$accessible,$widgetRefused,'31','61:1')
+$null = Invoke-JsonCommand 2 @('repair-widget-association',$accessible,$widgetRefused,'7','61')
+$null = Invoke-JsonCommand 2 @('repair-widget-association',$repairedWidget,$widgetRefused,'32','62')
+$null = Invoke-JsonCommand 2 @('repair-widget-association',(Join-Path $output 'accessible-form-conflict.pdf'),$widgetRefused,'32','62')
+$null = Invoke-JsonCommand 2 @('repair-widget-association',(Join-Path $output 'tab-order-xfa.pdf'),$widgetRefused,'31','62')
+if (Test-Path -LiteralPath $widgetRefused) { throw 'A refused form repair wrote an output.' }
+$annOn = @($annClean.Annotations[1].Appearances | Where-Object Object -eq '27 0 R')[0]
+$annOff = @($annClean.Annotations[1].Appearances | Where-Object Object -eq '28 0 R')[0]
+$annBadOn = @($annBad.Annotations[1].Appearances | Where-Object Object -eq '27 0 R')[0]
+$annDetached = @($annBad.Annotations[1].Appearances | Where-Object Object -eq '37 0 R')[0]
+if (!$annClean.Complete -or $annClean.Review -or ($annClean.Annotations.Status -join ',') -ne 'tagged,appearance-owned' -or
+    $annClean.Annotations[0].ObjectOwner.MappedOwner -ne '30 0 R' -or !$annOn.NormalSelection -or
+    $annOn.Associations[0].MappedOwner -ne '31 0 R' -or $annOff.NormalSelection -or ($annOff.States -join ',') -ne 'N/Off,R' -or
+    ($annInferred.Annotations.Status -join ',') -ne 'tagged,appearance-owned' -or $annShared.Complete -or $annMissingState.Complete -or
+    $annBudget.Complete -or 'Document-wide appearance states exceeded the inspection limit.' -notin $annBudget.Notes -or
+    !$annBad.Complete -or $annBad.Annotations[0].Status -ne 'untagged' -or $annBad.Annotations[2].Membership -ne 'not-on-page' -or
+    $annBadOn.Associations[0].ContentStatus -ne 'duplicate-sequence' -or $annBadOn.Associations[0].OwnerStatus -ne 'different-owner' -or
+    $annDetached.Attachment -ne 'not-attached' -or $annDetached.Associations[0].ContentStatus -ne 'appearance-not-attached') {
+    throw 'Annotation audit lost ownership, selection state, detached claims or incomplete coverage.'
+}
+if (!$formOwners.Complete -or ($formOwners.Forms.Object -join ',') -ne '26 0 R,27 0 R' -or
+    ($formOwners.Forms.KeyStatus -join ',') -ne 'owner-array,object-owner' -or
+    $formOwners.Forms[0].Associations[0].MappedOwner -ne '30 0 R' -or $formOwners.Forms[1].Associations[0].MappedOwner -ne '31 0 R' -or
+    ($sharedFormKey.Forms.KeyStatus -join ',') -ne 'shared-form-key,shared-form-key' -or
+    ($formRows.Mcid -join ',') -ne '0,1,2,3,4,5' -or
+    ($formRows.OwnerStatus -join ',') -ne 'matched,matched,different-owner,missing-owner,invalid-owner,unclaimed-content' -or
+    ($formRows.ContentStatus -join ',') -ne 'sequence-present,missing-sequence,duplicate-sequence,sequence-present,sequence-present,sequence-present' -or
+    $formMismatches.Forms[2].Object -ne '28 0 R' -or $formMismatches.Forms[2].Associations[0].ContentStatus -ne 'form-not-invoked') {
+    throw 'Form ParentTree inspection lost a claim or confused reachability, generations, key sharing or content ownership.'
+}
+foreach ($mode in 'direct','indirect','explicit') {
+    $formSource = Join-Path $output "form-repair-$mode.pdf"
+    $formCopy = Join-Path $output "form-repaired-$mode.pdf"
+    $beforeHash = (Get-FileHash -LiteralPath $formSource).Hash
+    $repairArgs = @('repair-form-owner', $formSource, $formCopy, '30')
+    if ($mode -eq 'explicit') { $repairArgs += @('26:0','0') }
+    $formSaved = Invoke-JsonCommand 0 $repairArgs
+    $formReport = Invoke-JsonCommand 0 @('form-owners', $formCopy, '1')
+    $formDiff = Invoke-JsonCommand 0 @('diff', $formSource, $formCopy, '--visual')
+    $objectId = if ($mode -eq 'indirect') { '29' } else { '20' }
+    $originalObject = Invoke-JsonCommand 0 @('object', $formSource, $objectId)
+    $formObject = Invoke-JsonCommand 0 @('object', $formCopy, $objectId)
+    $expectedObject = [regex]::new('\[null(?=\s|\])').Replace($originalObject.syntax, '[30 0 R', 1)
+    if ($formSaved.status -ne 'verified' -or $formReport.Forms[0].Associations[0].MappedOwner -ne '30 0 R' -or
+        $formReport.Forms[1].Associations[0].MappedOwner -ne '31 0 R' -or !$formDiff.visualEvaluated -or
+        $formDiff.changedPageRasters.Count -ne 0 -or (Get-FileHash -LiteralPath $formSource).Hash -ne $beforeHash -or
+        $expectedObject -ceq $originalObject.syntax -or $expectedObject -cne $formObject.syntax) {
+        throw "Form owner repair failed or changed unrelated content for $mode."
+    }
+}
+$refusedForm = Join-Path $output 'form-repair-refused.pdf'
+foreach ($fixture in 'form-repair-shared-array.pdf','form-repair-nested-reuse.pdf','form-repair-covered.pdf','form-repair-appearance-reuse.pdf','form-repair-nested-appearance-reuse.pdf','form-repair-explicit.pdf','form-owners-clean.pdf','form-owners-shared-key.pdf') {
+    $null = Invoke-JsonCommand 2 @('repair-form-owner', (Join-Path $output $fixture), $refusedForm, '30')
+    if (Test-Path -LiteralPath $refusedForm) { throw 'An unverified Form owner repair was published.' }
+}
+$duplicates = @($markedScopes.Findings | Where-Object Kind -eq 'duplicate-mcid')
+$invalid = @($markedScopes.Findings | Where-Object Kind -eq 'invalid-mcid')
+$unmarked = @($markedScopes.Findings | Where-Object Kind -eq 'unmarked-paint')
+if (!$markedScopes.Complete -or $markedScopes.Scopes -ne 4 -or ($duplicates.Scope -join ',') -ne '3 0 R,27 0 R' -or
+    ($duplicates.Mcid -join ',') -ne '0,0' -or $invalid.Count -ne 3 -or ($invalid.Scope -join ',') -ne '27 0 R,27 0 R,27 0 R' -or
+    $unmarked.Count -ne 1 -or $unmarked[0].Scope -ne '3 0 R' -or $unmarked[0].Message -notmatch '^1 paint' -or
+    !$markedClean.Complete -or $markedClean.Scopes -ne 3 -or $markedClean.Findings.Count -ne 0 -or
+    $markedIncomplete.Complete -or @($markedIncomplete.Findings | Where-Object Kind -eq 'incomplete').Count -ne 2) {
+    throw 'Marked-content inspection confused stream scopes, duplicate invocations, artifacts, or incomplete coverage.'
+}
 if ($noParentTree.KeyStatus -ne 'missing-page-key' -or $noParentTree.Associations.Count -ne 0 -or
     $parentTree.PageObject -ne '3 0 R' -or $parentTree.ParentKey -ne 3 -or $parentTree.Associations.Count -ne 3 -or
     ($parentTree.Associations.Status -join ',') -ne 'matched,matched,matched' -or
@@ -242,7 +678,7 @@ $defaultPolicy = Join-Path $output 'review-default.json'
 [IO.File]::WriteAllText($defaultPolicy, '{"schemaVersion":1,"name":"Defaults","rules":[]}')
 $defaultReview = Invoke-JsonCommand 1 @('validate-profile', $complex, $defaultPolicy)
 if ($policyReview.SchemaVersion -ne 1 -or $policyReview.ProfileSchemaVersion -ne 1 -or
-    $policyReview.ProfileVersion -ne '2026.12' -or $policyReview.RuleSetVersion -ne '1' -or
+    $policyReview.ProfileVersion -ne '2026.12' -or $policyReview.RuleSetVersion -ne '2' -or
     !$policyReview.ValidatorVersion -or $policyReview.ProfileSha256 -ne (Get-FileHash -LiteralPath $policyFile).Hash -or
     $policyReview.Errors -ne 0 -or $defaultReview.Errors -lt 1 -or $policyReview.Excluded.Count -ne 1 -or
     $policyReview.Excluded[0].Finding.Rule -ne 'PV-FIGURE' -or

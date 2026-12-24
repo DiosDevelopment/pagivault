@@ -11,6 +11,60 @@ namespace Pagivault.Windows
 {
     internal static class OcrCopy
     {
+        internal const int SearchablePageLimit = 12;
+
+        internal static async Task<byte[]> Searchable(ClassicPdf document, WindowsRenderer source, int page)
+        {
+            if (source.PasswordProtected || source.PageCount != document.Pages.Count || document.StructureRootReference != null)
+                throw new InvalidDataException("Searchable OCR requires an unencrypted, untagged scan with matching page counts.");
+            if (page < -1 || page >= document.Pages.Count) throw new InvalidDataException("Choose an existing page for searchable OCR.");
+            if (page < 0 && document.Pages.Count > SearchablePageLimit)
+                throw new InvalidDataException("Whole-document searchable OCR accepts up to 12 pages. Choose an individual page.");
+            document.RequireEditable();
+            var pages = Enumerable.Range(Math.Max(0, page), page < 0 ? document.Pages.Count : 1).ToArray();
+            var scans = new List<PageMarkup>();
+            foreach (int index in pages)
+            {
+                var scan = new PageMarkup(document, index);
+                scan.CheckScan(source.PageSize(index));
+                scans.Add(scan);
+            }
+            var changes = new Dictionary<int, string>();
+            var verify = new List<Action<ClassicPdf>>();
+            var editedPages = new List<int>();
+            int next = document.NextObjectNumber();
+            for (int i = 0; i < pages.Length; i++)
+            {
+                var lines = await ScannedText.Recognize(source, pages[i], searchable: true);
+                if (lines.Length == 0) continue;
+                verify.Add(scans[i].WriteSearchable(changes, ref next, lines));
+                editedPages.Add(pages[i]);
+            }
+            if (editedPages.Count == 0) throw new InvalidDataException("Windows OCR found no English text in the selected scan pages.");
+            var candidate = document.Incremental(changes);
+            if (candidate.Length > ClassicPdf.InputLimit)
+                throw new InvalidDataException("The searchable PDF exceeds the 64 MiB PDF limit.");
+            var saved = new ClassicPdf(candidate);
+            if (!saved.Pages.Select(saved.Raw).SequenceEqual(document.Pages.Select(document.Raw)))
+                throw new InvalidDataException("Page references changed in the searchable PDF.");
+            foreach (var check in verify) check(saved);
+            using (var reopened = await WindowsRenderer.Open(candidate))
+            {
+                if (reopened.PageCount != document.Pages.Count) throw new InvalidDataException("Windows could not reopen every page of the searchable PDF.");
+                foreach (int index in editedPages)
+                {
+                    double zoom = source.InitialZoom(index);
+                    using (var before = await source.Render(index, zoom))
+                    using (var after = await reopened.Render(index, zoom))
+                    {
+                        if (before.Size != after.Size || !PdfEdits.RasterDigest(before).SequenceEqual(PdfEdits.RasterDigest(after)))
+                            throw new InvalidDataException("Page pixels changed when adding searchable text.");
+                    }
+                }
+            }
+            return candidate;
+        }
+
         internal static async Task<byte[]> Build(WindowsRenderer source)
         {
             int pages = source.PageCount;

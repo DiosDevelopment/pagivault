@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0
+
+- Added automatic tagging for supported untagged PDFs, with a reading-order proposal, explicit approval, and verified Save As.
+- Added font metrics and character mappings for the 14 standard PDF fonts, expanding original-font editing, extraction, and tag proposals for supported text.
+- Added searchable English OCR for supported image-only scans, with whole-document and selected-page output.
+- Added marked-content inspection and verified repairs for supported Form and annotation ownership. Added link label and destination review, link description edits, and supported widget association repair.
+- Added annotation tab-order inspection, keyboard review, and supported order editing. Expanded tag navigation and supported moves, wraps, and unwrapping.
+
 ## 1.2.0
 
 - Added an active PDF object browser and JSON export for individual indirect objects.

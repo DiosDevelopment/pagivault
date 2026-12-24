@@ -32,6 +32,8 @@ namespace Pagivault.Windows
             await TestMarkupAndFormats(output);
             await TestDirectText(output);
             await TestUntaggedPageText(output);
+            await TestStandardFontText(output);
+            await TestAutoTags(output);
             await TestViewingFallback(output);
             Console.WriteLine("Standalone checks passed: classic and compressed PDF workflows, page markup, five export formats, reporting, local classification, and EOF repair.");
         }
@@ -83,15 +85,167 @@ namespace Pagivault.Windows
                     "The saved untagged PDF did not reopen with the edited visible text.");
         }
 
+        private static async Task TestStandardFontText(string output)
+        {
+            var faces = new[] { "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Helvetica", "Helvetica-Bold",
+                "Helvetica-Oblique", "Helvetica-BoldOblique", "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique", "Symbol", "ZapfDingbats" };
+            var contents = new StringBuilder("BT\n");
+            var expected = new List<string>();
+            var resources = new StringBuilder();
+            var fonts = new List<string>();
+            for (int i = 0; i < faces.Length; i++)
+            {
+                string encoding = i == 1 ? " /Encoding /WinAnsiEncoding" : i == 2 ? " /Encoding /MacRomanEncoding" : "";
+                fonts.Add("<< /Type /Font /Subtype /Type1 /BaseFont /" + faces[i] + encoding + " >>");
+                resources.AppendFormat(CultureInfo.InvariantCulture, "/F{0} {1} 0 R ", i, i + 5);
+                string run = "(Standard font line) Tj";
+                string text = "Standard font line";
+                if (i == 0) { run = "[(Times) -240 (Roman paragraph)] TJ"; text = "Times Roman paragraph"; }
+                if (i == 1) { run = "<93436166E994> Tj"; text = "\u201cCaf\u00e9\u201d"; }
+                if (i == 2) { run = "<4361668E> Tj"; text = "Caf\u00e9"; }
+                if (i == 3) { run = "<496E6BA973> Tj"; text = "Ink's"; }
+                if (i == 12) { run = "<61> Tj"; text = "\u03b1"; }
+                if (i == 13) { run = "<21> Tj"; text = "\u2701"; }
+                expected.Add(text);
+                contents.AppendFormat(CultureInfo.InvariantCulture, "/F{0} 13 Tf 1 0 0 1 36 {1} Tm {2}\n", i, 492 - 30 * i, run);
+            }
+            contents.AppendLine("ET");
+            var bytes = Feasibility.BuildClassic(new[] {
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 530] /Resources << /Font << " + resources + " >> >> /Contents 4 0 R >>",
+                TestStream(contents.ToString())
+            }.Concat(fonts).ToArray());
+            var original = new ClassicPdf(bytes);
+            var times = TextEditFont.Open(original, ClassicPdf.Reference(5, 0));
+            Require(Math.Abs(times.Advance(new byte[] { 65, 87 }, 10) - 16.66) < .001 &&
+                times.Decode(new byte[] { 0 }) == null && times.Encode("\u2603") == null,
+                "The built-in font reader accepted an undefined glyph or returned the wrong Times advances.");
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(bytes, token);
+            var input = Path.Combine(output, "standard-font-source.pdf");
+            File.WriteAllBytes(input, bytes);
+            var proposal = await document.PreviewAutoTags(token);
+            Require(proposal.CanApply && proposal.Pages.Single().Blocks.SelectMany(block => block.Children.Length == 0 ?
+                new[] { block.Text } : block.Children.Select(child => child.Text)).SequenceEqual(expected),
+                "The auto-tag proposal did not decode the full standard font fixture in order.");
+            var tagged = Path.Combine(output, "standard-font-tagged.pdf");
+            await document.SaveAutoTags(tagged, proposal.Approval, token);
+            var annotated = new ClassicPdf(ClassicPdf.ReadFile(tagged));
+            Require(expected.Select((text, i) => MarkedText.ReadForExport(annotated, 0)[i] == text).All(ok => ok),
+                "Reopened marked text differed across standard fonts or lost a word gap.");
+            var frame = await document.Display(0, 1, 0, token);
+            using (frame.Image)
+            {
+                Require(frame.TextAreas.Select(area => area.Text).SequenceEqual(expected),
+                    "Original-font editing did not expose the standard font runs.");
+                var updated = await document.Apply(new WorkerEdit { Kind = "replace-text", Page = 0,
+                    Number = frame.TextAreas[1].Id, Value = "Caf\u00e9" }, token, 0);
+                updated.Image.Dispose();
+            }
+            var edited = Path.Combine(output, "standard-font-edited.pdf");
+            await document.Save(edited, token);
+            Require(MarkedText.ReadUntaggedPage(new ClassicPdf(ClassicPdf.ReadFile(edited)), 0).Contains("Caf\u00e9") &&
+                bytes.SequenceEqual(ClassicPdf.ReadFile(input)), "The WinAnsi text change did not reopen correctly or the source was modified.");
+        }
+
+        private static async Task TestAutoTags(string output)
+        {
+            string intro = "BT /F1 24 Tf 1 0 0 1 30 370 Tm (Quarterly notes) Tj /F1 12 Tf " +
+                "1 0 0 1 30 340 Tm (Work continued in April.) Tj 1 0 0 1 30 326 Tm (The second line follows.) Tj " +
+                "1 0 0 1 42 295 Tm (1. Open the report) Tj 1 0 0 1 42 281 Tm (2. Check the figures) Tj ET\n";
+            string table = "BT /F1 12 Tf " + string.Join(" ", new[] { "North", "East", "West" }.Select((name, i) =>
+                string.Format(CultureInfo.InvariantCulture, "1 0 0 1 32 {0} Tm ({1}) Tj 1 0 0 1 175 {0} Tm ({2}) Tj", 245 - 19 * i, name, i + 15))) + " ET\n";
+            string image = "q 50 0 0 36 46 100 cm /Im Do Q\n";
+            string artifact = "/Artifact BMC .7 g 10 18 240 2 re f EMC\n";
+            string columns = "BT /F1 12 Tf " + string.Join(" ", Enumerable.Range(0, 4).Select(i =>
+                string.Format(CultureInfo.InvariantCulture, "1 0 0 1 24 {0} Tm (Left column line {1}) Tj 1 0 0 1 180 {0} Tm (Right column line {1}) Tj", 340 - 17 * i, i + 1))) + " ET\n";
+            var bytes = AutoTagFixture(intro + table + image + artifact, columns + artifact);
+            var path = Path.Combine(output, "auto-tag-source.pdf");
+            File.WriteAllBytes(path, bytes);
+            var cancellation = CancellationToken.None;
+            var source = await SandboxDocument.Open(bytes, cancellation);
+            var proposal = await source.PreviewAutoTags(cancellation);
+            Require(proposal.CanApply && proposal.Approval == "tag-v1:" + Cli.Fingerprint(bytes) && proposal.Pages.Length == 3 &&
+                proposal.Pages[0].Blocks.Select(block => block.Role).SequenceEqual(new[] { "H1", "P", "L", "Table", "Figure" }) &&
+                proposal.Pages[0].Blocks[1].Children.Length == 2 && proposal.Pages[0].Blocks[2].Children.Length == 2 &&
+                proposal.Pages[0].Blocks[3].Children.All(row => row.Role == "TR" && row.Children.Length == 2 && row.Children.All(cell => cell.Role == "TD")) &&
+                proposal.Pages[0].Notes.Any(note => note.Contains("descriptions")) && proposal.Pages[0].Notes.Any(note => note.Contains("headers")) &&
+                proposal.Pages[1].Blocks.Length == 2 && proposal.Pages[1].Blocks[0].Children.All(line => line.Text.StartsWith("Left column")) &&
+                proposal.Pages[1].Blocks[1].Children.All(line => line.Text.StartsWith("Right column")) && proposal.Pages[2].Blocks.Length == 0,
+                "The proposal did not expose the expected heading, paragraph, list, table, image and independent columns.");
+
+            var changed = await SandboxDocument.Open(AutoTagFixture(intro + table + image + artifact, columns + artifact, true), cancellation);
+            var rtl = await changed.PreviewAutoTags(cancellation);
+            Require(rtl.CanApply && rtl.Pages[1].Blocks[0].Children.All(line => line.Text.StartsWith("Right column")),
+                "The proposal did not honor the viewer's right-to-left column direction.");
+            var rejected = Path.Combine(output, "auto-tag-refused.pdf");
+            try { await changed.SaveAutoTags(rejected, proposal.Approval, cancellation); }
+            catch (InvalidDataException error) { Require(error.Message.Contains("exact source"), "Unexpected approval error."); }
+            Require(!File.Exists(rejected), "Approval for a different PDF published an output.");
+
+            var outputPath = Path.Combine(output, "auto-tag-verified.pdf");
+            await source.SaveAutoTags(outputPath, proposal.Approval, cancellation);
+            var published = ClassicPdf.ReadFile(outputPath);
+            var reopened = new ClassicPdf(published);
+            Require(File.ReadAllBytes(path).SequenceEqual(bytes) && published.Take(bytes.Length).SequenceEqual(bytes) &&
+                reopened.Tags.Single().Children.Count == 2 && reopened.InspectParentTree(0).Associations.Length == 12 &&
+                reopened.InspectParentTree(1).Associations.Length == 8 && reopened.InspectParentTree(2).ParentKey == null &&
+                PdfSyntax.Bytes.GetString(reopened.PageContentBytes(0)).Contains(artifact), "The tagged output changed the original or lost a page association or artifact.");
+            Require(MarkedText.ReadForExport(reopened, 0)[0] == "Quarterly notes" &&
+                MarkedText.ReadForExport(reopened, 1)[4] == "Right column line 1", "Logical reading order did not survive reopening.");
+            var alreadyTagged = await SandboxDocument.Open(published, cancellation);
+            Require(!(await alreadyTagged.PreviewAutoTags(cancellation)).CanApply, "The proposal was allowed to replace existing tags.");
+
+            var uncertain = AutoTagFixture(intro, "q 20 20 40 40 re f Q\n");
+            File.WriteAllBytes(Path.Combine(output, "auto-tag-uncertain.pdf"), uncertain);
+            var unresolved = await SandboxDocument.Open(uncertain, cancellation);
+            var refusal = await unresolved.PreviewAutoTags(cancellation);
+            Require(!refusal.CanApply && refusal.Approval == null && refusal.Pages[0].Blocks.Length > 0 &&
+                refusal.Pages[1].Notes.Any(note => note.Contains("ownership")), "An unresolved drawing did not block publishing the entire proposal.");
+            try { await unresolved.SaveAutoTags(rejected, proposal.Approval, cancellation); }
+            catch (InvalidDataException error) { Require(error.Message.Contains("no applicable"), "Unexpected unresolved-content error."); }
+            Require(!File.Exists(rejected), "The worker published partial coverage of a document with unresolved paint.");
+
+            var repeated = await SandboxDocument.Open(AutoTagFixture(intro, columns, false,
+                "BT /F1 12 Tf 1 0 0 1 32 20 Tm (Quarterly publication) Tj ET\n"), cancellation);
+            var marginReview = await repeated.PreviewAutoTags(cancellation);
+            var margin = marginReview.ArtifactSuggestions.Single();
+            Require(marginReview.CanApply && margin.Text == "Quarterly publication" && margin.Position == "Bottom margin" &&
+                margin.Pages.SequenceEqual(new[] { 1, 2, 3 }) && marginReview.Pages[2].Blocks.Single().Text == margin.Text &&
+                proposal.ArtifactSuggestions.Length == 0, "Artifact suggestions did not distinguish repeated margin text from body content.");
+        }
+
+        private static byte[] AutoTagFixture(string first, string second, bool rtl = false, string shared = "% shared blank stream\n")
+        {
+            return Feasibility.BuildClassic(new[] {
+                "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked false >>" + (rtl ? " /ViewerPreferences << /Direction /R2L >>" : "") + " >>",
+                "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 300 400] " +
+                    "/Resources << /Font << /F1 9 0 R >> /XObject << /Im 10 0 R >> >> >>",
+                "<< /Type /Page /Parent 2 0 R /Contents [6 0 R 8 0 R] >>",
+                "<< /Type /Page /Parent 2 0 R /Contents [7 0 R 8 0 R] >>",
+                "<< /Type /Page /Parent 2 0 R /Contents 8 0 R >>",
+                TestStream(first), TestStream(second), TestStream(shared),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 " +
+                    "/Filter /ASCIIHexDecode /Length 7 >>\nstream\n2563A0>\nendstream",
+                "<< /Title (Auto-tag regression) >>"
+            });
+        }
+
+        private static string TestStream(string body)
+        { return "<< /Length " + body.Length.ToString(CultureInfo.InvariantCulture) + " >>\nstream\n" + body + "endstream"; }
+
         private static async Task TestViewingFallback(string output)
         {
             const string drawing = "0 .4 .5 rg 20 20 40 30 re f\n";
             var objects = new[] {
-                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R >>",
                 "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4000 3000] /Contents 4 0 R >>",
                 "<< /Length " + drawing.Length + " >>\nstream\n" + drawing + "endstream",
-                "null", "null", "null", "null", "null", "null", "<< /Title (Fallback fixture) >>", "<<%\n>>"
+                "<< /Type /StructTreeRoot /K 6 0 R >>", "<< /Type /StructElem /S /P /P 7 0 R >>",
+                "null", "null", "null", "null", "<< /Title (Fallback fixture) >>", "<<%\n>>"
             };
             var token = CancellationToken.None;
             byte[] initial = Feasibility.BuildClassic(objects);
@@ -103,9 +257,6 @@ namespace Pagivault.Windows
                 objects[11] = "<<%" + new string('a', padding + 417000 - bytes.Length) + "\n>>";
                 bytes = Feasibility.BuildClassic(objects);
             }
-            // A recognized PDF header outside the editing parser's supported version range.
-            bytes[5] = (byte)'2';
-            bytes[7] = (byte)'0';
             Require(bytes.Length == 417000, "The fallback fixture size changed.");
             File.WriteAllBytes(Path.Combine(output, "viewing-only-417kb.pdf"), bytes);
             var document = await SandboxDocument.Open(bytes, token);
@@ -299,6 +450,13 @@ namespace Pagivault.Windows
             File.WriteAllBytes(Path.Combine(output, "indirect-header-attributes.pdf"), pdf.Incremental(
                 new Dictionary<int, string> { { 15, shared }, { 21, "<< /O /Table /Scope /Column >>" } }));
             WriteSpanFixtures(pdf, output);
+            WriteMarkedContentFixtures(pdf, output);
+            WriteFormOwnerFixtures(pdf, output);
+            WriteAnnotationOwnerFixtures(pdf, output);
+            WriteLinkBindingFixtures(pdf, output);
+            WriteLinkReviewFixtures(pdf, output);
+            WriteAnnotationTabOrderFixtures(pdf, output);
+            WriteAccessibleFormFixtures(pdf, output);
             var owners = pdf.Resolve(ClassicPdf.Reference(20, 0));
             var mismatched = pdf.Replace(owners, "Nums", "[3 [8 0 R null 9 0 R 16 0 R 42]]");
             File.WriteAllBytes(Path.Combine(output, "parent-tree-mismatches.pdf"),
@@ -350,6 +508,430 @@ namespace Pagivault.Windows
                 Reports.Export(pdf, path);
                 Require(File.ReadAllText(path).Contains("PV-FIGURE"), "Exported report omitted figure evidence.");
             }
+        }
+
+        private static void WriteMarkedContentFixtures(ClassicPdf pdf, string output)
+        {
+            const string form = " /Type /XObject /Subtype /Form /BBox [0 0 10 10]";
+            var page = pdf.Resolve(ClassicPdf.Reference(3, 0));
+            var contents = pdf.Replace(page, "Contents", "[4 0 R 25 0 R]");
+            var dictionary = PdfSyntax.Bytes.GetBytes(contents);
+            var pageWithForms = pdf.Replace(new PdfSyntax(dictionary, 0, dictionary.Length).Read(), "Resources",
+                "<< /XObject << /A 26 0 R /B 27 0 R /C 28 0 R >> >>");
+            var edits = new Dictionary<int, string> {
+                { 3, pageWithForms },
+                { 4, MarkedStream("/P << /MCID 0 >> BDC 0 0 10 10 re f\n") },
+                { 25, MarkedStream("EMC\n/Span << /MCID 0 >> BDC EMC\n/Artifact BMC /C Do 0 0 10 10 re f EMC\n/A Do /A Do /B Do\n0 0 m 2 2 l S\n") },
+                { 26, MarkedStream("/P /Named BDC 0 0 10 10 re f EMC\n", form + " /Resources << /Properties << /Named 29 0 R >> >>") },
+                { 27, MarkedStream("/P << /MCID 0 >> BDC EMC\n/P << /MCID 0 >> BDC EMC\n/P << /MCID -1 >> BDC EMC\n" +
+                    "/P << /MCID 2.5 >> BDC EMC\n/P << /MCID 5 >> DP\n", form) },
+                { 28, MarkedStream("0 0 10 10 re f\n", form) },
+                { 29, "<< /MCID 0 >>" }
+            };
+            File.WriteAllBytes(Path.Combine(output, "marked-content-scopes.pdf"), pdf.Incremental(edits));
+            edits[25] = MarkedStream("EMC\n/Artifact BMC /C Do EMC\n/A Do /A Do\n");
+            File.WriteAllBytes(Path.Combine(output, "marked-content-clean.pdf"), pdf.Incremental(edits));
+            edits[25] = MarkedStream("EMC\n/B Do BI /W 1 /H 1 /BPC 8 /CS /G ID x EI\n");
+            edits[27] = MarkedStream("/B Do\n", form);
+            File.WriteAllBytes(Path.Combine(output, "marked-content-incomplete.pdf"), pdf.Incremental(edits));
+        }
+
+        private static void WriteFormOwnerFixtures(ClassicPdf pdf, string output)
+        {
+            const string form = " /Type /XObject /Subtype /Form /BBox [0 0 10 10]";
+            var page = pdf.Resolve(ClassicPdf.Reference(3, 0));
+            var edits = new Dictionary<int, string> {
+                { 3, pdf.Replace(page, "Resources", "<< /XObject << /A 26 0 R /B 27 0 R >> >>") },
+                { 4, MarkedStream("/A Do /B Do\n") },
+                { 7, "<< /Type /StructElem /S /Document /P 6 0 R /K [30 0 R 31 0 R] /Pg 3 0 R >>" },
+                { 20, "<< /Nums [8 29 0 R 9 31 0 R] >>" },
+                { 26, MarkedStream("/P << /MCID 0 >> BDC 0 0 10 10 re f EMC\n", form + " /StructParents 8") },
+                { 27, MarkedStream("0 0 10 10 re f\n", form + " /StructParent 9") },
+                { 29, "[30 0 R]" },
+                { 30, "<< /Type /StructElem /S /P /P 7 0 R /K << /Type /MCR /Stm 26 0 R /MCID 0 >> >>" },
+                { 31, "<< /Type /StructElem /S /Figure /P 7 0 R /K [33 0 R] >>" },
+                { 33, "<< /Type /OBJR /Obj 27 0 R /Pg 3 0 R >>" }
+            };
+            File.WriteAllBytes(Path.Combine(output, "form-owners-clean.pdf"), pdf.Incremental(edits));
+            edits[29] = "[null % keep this comment\n]";
+            File.WriteAllBytes(Path.Combine(output, "form-repair-indirect.pdf"), pdf.Incremental(edits));
+            edits[38] = "<< /Alias 29 0 R >>";
+            File.WriteAllBytes(Path.Combine(output, "form-repair-shared-array.pdf"), pdf.Incremental(edits));
+            edits.Remove(38);
+            edits[20] = "<< /Nums [8 [null % keep this comment\n] 9 31 0 R] >>";
+            File.WriteAllBytes(Path.Combine(output, "form-repair-direct.pdf"), pdf.Incremental(edits));
+            edits[20] = "<< /Limits [8 9] /Nums [8 [null] 9 31 0 R] >>";
+            edits[19] = "<< /Type /Annot /Subtype /Link /Rect [20 20 30 30] /StructParent 4 >>";
+            edits[7] = "<< /Type /StructElem /S /Document /P 6 0 R /K [30 0 R 31 0 R 32 0 R] /Pg 3 0 R >>";
+            edits[32] = "<< /Type /StructElem /S /Link /P 7 0 R /K << /Type /OBJR /Obj 19 0 R >> >>";
+            File.WriteAllBytes(Path.Combine(output, "mixed-owner-repair.pdf"), pdf.Incremental(edits));
+            edits.Remove(32);
+            edits.Remove(19);
+            edits[7] = "<< /Type /StructElem /S /Document /P 6 0 R /K [30 0 R 31 0 R] /Pg 3 0 R >>";
+            edits[20] = "<< /Nums [8 [null % keep this comment\n] 9 31 0 R] >>";
+            edits[19] = "<< /Type /Annot /Subtype /Stamp /Rect [20 20 30 30] /AP << /N 26 0 R >> >>";
+            File.WriteAllBytes(Path.Combine(output, "form-repair-appearance-reuse.pdf"), pdf.Incremental(edits));
+            edits[19] = "<< /Type /Annot /Subtype /Stamp /Rect [20 20 30 30] /AP << /N 39 0 R >> >>";
+            edits[39] = MarkedStream("/A Do\n", form + " /Resources << /XObject << /A 26 0 R >> >>");
+            File.WriteAllBytes(Path.Combine(output, "form-repair-nested-appearance-reuse.pdf"), pdf.Incremental(edits));
+            edits.Remove(39);
+            edits.Remove(19);
+            edits[4] = MarkedStream("/Outer Do /Outer Do /B Do\n");
+            edits[3] = pdf.Replace(page, "Resources", "<< /XObject << /B 27 0 R /Outer 36 0 R >> >>");
+            edits[36] = MarkedStream("/A Do\n", form + " /Resources << /XObject << /A 26 0 R >> >>");
+            File.WriteAllBytes(Path.Combine(output, "form-repair-nested-reuse.pdf"), pdf.Incremental(edits));
+            edits.Remove(36);
+            edits[3] = pdf.Replace(page, "Resources", "<< /XObject << /A 26 0 R /B 27 0 R >> >>");
+            edits[4] = MarkedStream("/Artifact BMC /A Do EMC /B Do\n");
+            File.WriteAllBytes(Path.Combine(output, "form-repair-covered.pdf"), pdf.Incremental(edits));
+            edits[4] = MarkedStream("/A Do /B Do\n");
+            edits[20] = "<< /Nums [8 [null 30 0 R] 9 31 0 R] >>";
+            edits[26] = MarkedStream("/P << /MCID 0 >> BDC EMC /P << /MCID 1 >> BDC EMC\n", form + " /StructParents 8");
+            edits[30] = "<< /Type /StructElem /S /P /P 7 0 R /K [<< /Type /MCR /Stm 26 0 R /MCID 0 >> << /Type /MCR /Stm 26 0 R /MCID 1 >>] >>";
+            File.WriteAllBytes(Path.Combine(output, "form-repair-explicit.pdf"), pdf.Incremental(edits));
+            edits[26] = MarkedStream("/P << /MCID 0 >> BDC 0 0 10 10 re f EMC\n", form + " /StructParents 8");
+            edits[30] = "<< /Type /StructElem /S /P /P 7 0 R /K << /Type /MCR /Stm 26 0 R /MCID 0 >> >>";
+            edits[29] = "[30 0 R]";
+            edits[20] = "<< /Nums [8 29 0 R 9 31 0 R] >>";
+            edits[27] = MarkedStream("0 0 10 10 re f\n", form + " /StructParent 8");
+            File.WriteAllBytes(Path.Combine(output, "form-owners-shared-key.pdf"), pdf.Incremental(edits));
+            edits[27] = MarkedStream("0 0 10 10 re f\n", form + " /StructParent 9");
+            edits[7] = "<< /Type /StructElem /S /Document /P 6 0 R /K [30 0 R 31 0 R 32 0 R 34 0 R] /Pg 3 0 R >>";
+            edits[20] = "<< /Nums [8 29 0 R 9 31 0 R 10 [34 0 R]] >>";
+            edits[26] = MarkedStream("/P << /MCID 0 >> BDC EMC /P << /MCID 2 >> BDC EMC /P << /MCID 2 >> BDC EMC\n" +
+                "/P << /MCID 3 >> BDC EMC /P << /MCID 4 >> BDC EMC /P << /MCID 5 >> BDC EMC\n", form + " /StructParents 8");
+            edits[28] = MarkedStream("/P << /MCID 0 >> BDC EMC\n", form + " /StructParents 10");
+            edits[29] = "[30 0 R 30 0 R 31 0 R null 32 1 R null]";
+            edits[30] = "<< /Type /StructElem /S /P /P 7 0 R /K [<< /Type /MCR /Stm 26 0 R /MCID 0 >> 35 0 R] >>";
+            edits[32] = "<< /Type /StructElem /S /P /P 7 0 R /K [<< /Type /MCR /Stm 26 0 R /MCID 2 >> " +
+                "<< /Type /MCR /Stm 26 0 R /MCID 3 >> << /Type /MCR /Stm 26 0 R /MCID 4 >>] >>";
+            edits[34] = "<< /Type /StructElem /S /P /P 7 0 R /K << /Type /MCR /Stm 28 0 R /Pg 3 0 R /MCID 0 >> >>";
+            edits[35] = "<< /Type /MCR /Stm 26 0 R /MCID 1 >>";
+            File.WriteAllBytes(Path.Combine(output, "form-owners-mismatches.pdf"), pdf.Incremental(edits));
+        }
+
+        private static void WriteAnnotationOwnerFixtures(ClassicPdf pdf, string output)
+        {
+            const string form = " /Type /XObject /Subtype /Form /BBox [0 0 10 10]";
+            const string stamp = "<< /Type /Annot /Subtype /Stamp /Rect [20 20 30 30] /AP << /N << /On 27 0 R /Off 28 0 R >> /R 28 0 R >> ";
+            var page = pdf.Resolve(ClassicPdf.Reference(3, 0));
+            var edits = new Dictionary<int, string> {
+                { 3, pdf.Replace(page, "Annots", "[19 0 R 26 0 R]") },
+                { 4, MarkedStream("q Q\n") },
+                { 7, "<< /Type /StructElem /S /Document /P 6 0 R /Pg 3 0 R /K [30 0 R 31 0 R] >>" },
+                { 19, "<< /Type /Annot /Subtype /Link /Rect [2 2 10 10] /P 3 0 R /StructParent 8 >>" },
+                { 20, "<< /Nums [8 30 0 R 9 [31 0 R]] >>" },
+                { 26, stamp + "/AS /On >>" },
+                { 27, MarkedStream("/P << /MCID 0 >> BDC 0 0 10 10 re f EMC\n", form + " /StructParents 9") },
+                { 28, MarkedStream("0 0 10 10 re f\n", form) },
+                { 30, "<< /Type /StructElem /S /Link /P 7 0 R /K << /Type /OBJR /Obj 19 0 R >> >>" },
+                { 31, "<< /Type /StructElem /S /P /P 7 0 R /K [33 0 R] >>" },
+                { 33, "<< /Type /MCR /Stm 27 0 R /StmOwn 26 0 R /MCID 0 >>" }
+            };
+            File.WriteAllBytes(Path.Combine(output, "annotation-owners-clean.pdf"), pdf.Incremental(edits));
+            edits[20] = "<< /Nums [8 null % preserve owner comment\n9 [31 0 R]] >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-repair-null.pdf"), pdf.Incremental(edits));
+            edits[20] = "<< /Kids [41 0 R 42 0 R] >>";
+            edits[41] = "<< /Limits [8 8] /Nums [8 null] >>";
+            edits[42] = "<< /Limits [9 9] /Nums [9 [31 0 R]] >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-repair-null-kids.pdf"), pdf.Incremental(edits));
+            edits[41] = "<< /Limits [7 7] /Nums [7 null] >>";
+            edits[42] = "<< /Limits [9 9] /Kids [43 0 R] >>";
+            edits[43] = "<< /Limits [9 9] /Nums [9 [31 0 R]] >>";
+            edits[20] = "<< /Limits [7 9] /Kids [41 0 R 42 0 R] >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-repair-branched.pdf"), pdf.Incremental(edits));
+            edits[19] = "<< /Type /Annot /Subtype /Link /Rect [2 2 10 10] /P 3 0 R >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-repair-branched-allocate.pdf"), pdf.Incremental(edits));
+            edits[19] = "<< /Type /Annot /Subtype /Link /Rect [2 2 10 10] /P 3 0 R /StructParent 8 >>";
+            edits[41] = "<< /Limits [7 8] /Nums [7 null] >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-repair-missing-kids.pdf"), pdf.Incremental(edits));
+            edits.Remove(41);
+            edits.Remove(42);
+            edits.Remove(43);
+            edits[20] = "<< /Limits [9 9] /Nums [9 [31 0 R]] >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-repair-missing.pdf"), pdf.Incremental(edits));
+            edits[26] = stamp + "/AS /On /StructParent 8 >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-repair-shared-key.pdf"), pdf.Incremental(edits));
+            edits[26] = stamp + "/AS /On >>";
+            edits[19] = "<< /Type /Annot /Subtype /Link /Rect [2 2 10 10] /P 3 0 R >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-repair-allocate.pdf"), pdf.Incremental(edits));
+            edits[3] = pdf.Replace(page, "Annots", "[19 0 R 26 0 R 38 0 R]");
+            edits[38] = "<< /Type /Annot /Subtype /Link /Rect [30 30 45 45] >>";
+            edits[30] = "<< /Type /StructElem /S /Link /P 7 0 R /K [<< /Type /OBJR /Obj 19 0 R >> << /Type /OBJR /Obj 38 0 R >>] >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-repair-two-claims.pdf"), pdf.Incremental(edits));
+            edits.Remove(38);
+            edits[3] = pdf.Replace(page, "Annots", "[19 0 R 26 0 R]");
+            edits[19] = "<< /Type /Annot /Subtype /Link /Rect [2 2 10 10] /P 3 0 R /StructParent 8 >>";
+            edits[20] = "<< /Nums [8 30 0 R 9 [31 0 R]] >>";
+            edits[30] = "<< /Type /StructElem /S /Link /P 7 0 R /K << /Type /OBJR /Obj 19 0 R >> >>";
+            edits[33] = "<< /Type /MCR /Stm 27 0 R /MCID 0 >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-owners-inferred.pdf"), pdf.Incremental(edits));
+            edits[3] = pdf.Replace(page, "Annots", "[19 0 R 26 0 R 38 0 R]");
+            edits[38] = "<< /Type /Annot /Subtype /Stamp /Rect [50 50 60 60] /AP << /N 27 0 R >> >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-owners-shared.pdf"), pdf.Incremental(edits));
+            edits.Remove(38);
+            edits[3] = pdf.Replace(page, "Annots", "[19 0 R 26 0 R]");
+            edits[26] = stamp + "/AS /Missing >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-owners-missing-state.pdf"), pdf.Incremental(edits));
+            edits[26] = stamp + "/AS /On >>";
+            edits[19] = "<< /Type /Annot /Subtype /Link /Rect [2 2 10 10] /P 3 0 R >>";
+            edits[7] = "<< /Type /StructElem /S /Document /P 6 0 R /Pg 3 0 R /K [31 0 R 32 0 R] >>";
+            edits[20] = "<< /Nums [9 [32 0 R] 10 32 0 R 11 [31 0 R]] >>";
+            edits[27] = MarkedStream("/P << /MCID 0 >> BDC EMC /P << /MCID 0 >> BDC EMC\n", form + " /StructParents 9");
+            edits[31] = "<< /Type /StructElem /S /P /P 7 0 R /K [33 0 R << /Type /MCR /Stm 37 0 R /StmOwn 26 0 R /MCID 0 >>] >>";
+            edits[32] = "<< /Type /StructElem /S /Link /P 7 0 R /K << /Type /OBJR /Obj 35 0 R >> >>";
+            edits[33] = "<< /Type /MCR /Stm 27 0 R /StmOwn 26 0 R /MCID 0 >>";
+            edits[35] = "<< /Type /Annot /Subtype /Link /Rect [40 40 50 50] /StructParent 10 >>";
+            edits[37] = MarkedStream("/P << /MCID 0 >> BDC EMC\n", form + " /StructParents 11");
+            File.WriteAllBytes(Path.Combine(output, "annotation-owners-mismatches.pdf"), pdf.Incremental(edits));
+
+            var active = Enumerable.Range(100, 270).ToArray();
+            var large = new Dictionary<int, string> {
+                { 3, pdf.Replace(page, "Annots", "[" + string.Join(" ", active.Select(number => number + " 0 R")) + "]") },
+                { 40, "<< /N << " + string.Join(" ", Enumerable.Range(0, 64).Select(number => "/State" + number + " 28 0 R")) + " >> >>" },
+                { 28, MarkedStream("0 0 10 10 re f\n", form) }
+            };
+            foreach (int number in active)
+                large[number] = "<< /Subtype /Stamp /Rect [20 20 30 30] /AP 40 0 R /AS /State0 >>";
+            File.WriteAllBytes(Path.Combine(output, "annotation-owners-budget.pdf"), pdf.Incremental(large));
+        }
+
+        private static void WriteLinkBindingFixtures(ClassicPdf pdf, string output)
+        {
+            var page = pdf.Resolve(ClassicPdf.Reference(3, 0));
+            var edits = new Dictionary<int, string> {
+                { 3, pdf.Replace(page, "Annots", "[19 0 R]") },
+                { 4, MarkedStream("/Link << /MCID 0 >> BDC BT /F1 12 Tf 20 50 Td (First link label) Tj ET EMC\n" +
+                    "/Link << /MCID 1 >> BDC BT /F1 12 Tf 20 25 Td (Second link label) Tj ET EMC\n") },
+                { 7, "<< /Type /StructElem /S /Document /P 6 0 R /Pg 3 0 R /K [30 0 R 31 0 R] >>" },
+                { 19, "<< /Type /Annot /Subtype /Link /Rect [20 50 110 64] /P 3 0 R /Border [0 0 0] " +
+                    "/A << /S /URI /URI (https://example.invalid/test) >> /Contents (Fixture link) >>" },
+                { 20, "<< /Limits [3 3] /Nums [3 [30 0 R 31 0 R]] >>" },
+                { 30, "<< /Type /StructElem /S /Link /P 7 0 R /K 0 >>" },
+                { 31, "<< /Type /StructElem /S /Link /P 7 0 R /K << /Type /MCR /Pg 3 0 R /MCID 1 >> >>" }
+            };
+            File.WriteAllBytes(Path.Combine(output, "link-binding.pdf"), pdf.Incremental(edits));
+            string annotation = edits[19];
+            edits[19] = annotation.Replace("(Fixture link)", "[ (Malformed description) ]");
+            edits[30] = "<< /Type /StructElem /S /Link /P 7 0 R /K 0 /Alt /Malformed >>";
+            File.WriteAllBytes(Path.Combine(output, "link-description-malformed.pdf"), pdf.Incremental(edits));
+            edits[19] = annotation.Replace("(Fixture link)", "44 0 R");
+            edits[30] = "<< /Type /StructElem /S /Link /P 7 0 R /K 0 /Alt 44 0 R >>";
+            edits[44] = "(Shared link label)";
+            File.WriteAllBytes(Path.Combine(output, "link-description-shared.pdf"), pdf.Incremental(edits));
+            edits.Remove(44);
+            edits[19] = annotation;
+            edits[30] = "<< /Type /StructElem /S /Link /P 7 0 R /K 0 >>";
+            edits[2] = "<< /Type /Pages /Kids [3 0 R 40 0 R] /Count 2 >>";
+            edits[31] = "<< /Type /StructElem /S /Link /P 7 0 R /Pg 40 0 R >>";
+            edits[40] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>";
+            File.WriteAllBytes(Path.Combine(output, "link-binding-other-page.pdf"), pdf.Incremental(edits));
+            edits.Remove(2);
+            edits.Remove(40);
+            edits[31] = "<< /Type /StructElem /S /Link /P 7 0 R /K << /Type /MCR /Pg 3 0 R /MCID 1 >> >>";
+            edits[19] = "<< /Type /Annot /Subtype /Link /Rect [20 50 110 64] /P 3 0 R /Border [0 0 0] /Dest [3 0 R /Fit] >>";
+            File.WriteAllBytes(Path.Combine(output, "link-binding-dest.pdf"), pdf.Incremental(edits));
+            edits[6] = "<< /Type /StructTreeRoot /K 7 0 R >>";
+            edits[3] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [19 0 R] >>";
+            edits[30] = "<< /Type /StructElem /S /Link /P 7 0 R >>";
+            edits[31] = "<< /Type /StructElem /S /Link /P 7 0 R >>";
+            edits[4] = MarkedStream("q Q\n");
+            File.WriteAllBytes(Path.Combine(output, "link-binding-no-parent-tree.pdf"), pdf.Incremental(edits));
+            edits[7] = "<< /Type /StructElem /S /Document /P 6 0 R /K [30 0 R 31 0 R] >>";
+            edits[31] = "<< /Type /StructElem /S /Link /P 7 0 R /K 0 >>";
+            File.WriteAllBytes(Path.Combine(output, "link-binding-orphan-mcid.pdf"), pdf.Incremental(edits));
+        }
+
+        private static void WriteLinkReviewFixtures(ClassicPdf pdf, string output)
+        {
+            var page = pdf.Resolve(ClassicPdf.Reference(3, 0));
+            const string catalog = "<< /Type /Catalog /Pages 2 0 R /Lang (en) /MarkInfo << /Marked true >> /StructTreeRoot 6 0 R " +
+                "/Dests << /project [40 0 R /Fit] >> /Names << /Dests 53 0 R >> /URI << /Base (https://example.invalid/help/) >> >>";
+            var edits = new Dictionary<int, string> {
+                { 1, catalog },
+                { 2, "<< /Type /Pages /Kids [3 0 R 40 0 R] /Count 2 >>" },
+                { 4, MarkedStream("/Link << /MCID 0 >> BDC BT /F1 12 Tf 20 200 Td (Click) Tj ET EMC\n" +
+                    "/Span << /MCID 1 >> BDC BT /F1 12 Tf 50 200 Td (here.) Tj ET EMC\n" +
+                    "/Link << /MCID 2 >> BDC BT /F1 12 Tf 20 180 Td (Installation guide) Tj ET EMC\n" +
+                    "/Link << /MCID 3 >> BDC BT /F1 12 Tf 20 160 Td (Account settings) Tj ET EMC\n" +
+                    "/Link << /MCID 4 >> BDC BT /F1 12 Tf 20 140 Td (More) Tj ET EMC\n") },
+                { 6, "<< /Type /StructTreeRoot /K 7 0 R /ParentTree << /Nums [3 [30 0 R 50 0 R 31 0 R 33 0 R 35 0 R] " +
+                    "10 30 0 R 11 31 0 R 12 32 0 R 13 33 0 R 14 34 0 R 15 35 0 R 16 36 0 R 17 37 0 R 18 38 0 R] >> /ParentTreeNextKey 19 >>" },
+                { 7, "<< /Type /StructElem /S /Document /P 6 0 R /Pg 3 0 R /K [30 0 R 31 0 R 32 0 R 33 0 R 34 0 R 35 0 R 36 0 R 37 0 R 38 0 R] >>" },
+                { 40, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 360] >>" },
+                { 50, "<< /Type /StructElem /S /Span /P 30 0 R /K << /Type /MCR /Pg 3 0 R /MCID 1 >> >>" },
+                { 52, "(Account settings)" },
+                { 53, "<< /Names [(account) << /D [40 0 R /Fit] >> (project home) [40 0 R /Fit]] >>" },
+                { 54, "<< /R /P /T 54 0 R >>" }
+            };
+            var labels = new[] {
+                "|0 50 0 R", "/Alt (Read more)|2", "/Alt 52 0 R|", "|3", "/ActualText (Account settings)|",
+                "/Alt (Project home)|4", "/Alt (project home)|", "|", "/Alt (https://example.invalid/hidden)|"
+            };
+            var targets = new[] {
+                "/Dest [3 0 R /Fit]", "/Dest [40 0 R /XYZ null null 0]", "/A << /S /GoTo /D (account) >>",
+                "/Dest [3 0 R /Fit]", "/Dest /project", "/Dest (project home)", "/Dest [40 0 R /Fit]", "/Dest [40 0 R /FitB]", "/Dest [3 0 R /FitBH null]"
+            };
+            for (int i = 0; i < labels.Length; i++)
+            {
+                var parts = labels[i].Split('|');
+                edits.Add(30 + i, "<< /Type /StructElem /S /Link /P 7 0 R " + parts[0] + " /K [" + parts[1] +
+                    " << /Type /OBJR /Pg 3 0 R /Obj " + (60 + i) + " 0 R >>] >>");
+                edits.Add(60 + i, "<< /Type /Annot /Subtype /Link /P 3 0 R /Rect [20 50 110 64] /StructParent " +
+                    (10 + i) + " " + targets[i] + " >>");
+            }
+            var valid = Enumerable.Range(60, labels.Length).Select(id => id + " 0 R");
+            edits[3] = pdf.Replace(page, "Annots", "[" + string.Join(" ", valid) + "]");
+            File.WriteAllBytes(Path.Combine(output, "link-review-clean.pdf"), pdf.Incremental(edits));
+
+            var untagged = new[] {
+                "/Dest [99 0 R /Fit]", "/Dest (missing)", "/Dest [3 0 R /Fit] /A << /S /GoTo /D [3 0 R /Fit] >>",
+                "/Dest [3 0 R /XYZ null null -1]", "/A << /S /URI /URI (https://bad host/) >>",
+                "/A << /S /URI /URI (https://example.invalid/?token=fixture-secret) >>",
+                "/A << /S /GoToR /F (external-fixture.pdf) /D [0 /Fit] >>",
+                "/A << /S /GoToR /F (external-fixture.pdf) /D [-1 /Fit] >>",
+                "/A << /S /JavaScript /JS (inert-script-fixture) >>", "/Dest [3 0 R /FitR 100 0 50 100]",
+                "/A << /S /GoTo /D [3 0 R /Fit] /Next << /S /URI /URI (https://example.invalid/next) >> >>",
+                "/A << /S /URI /URI (manual.html) >>", "/Dest [3 0 R /FitH]", "/A << /S /URI /URI (file:///C:/external.pdf) >>",
+                "", "/Dest [40 0 R /FitH 0]", "/Dest [40 0 R /FitV 12]", "/Dest [40 0 R /FitBV null]",
+                "/Dest null /A << /Type null /S /GoTo /D [3 0 R /Fit] /Next null >>", "/A null /Dest [40 0 R /FitR 0 0 200 200]",
+                "/A << /S /GoToE /D (Chapter 1) /T << /R /C /N (child.pdf) >> >>",
+                "/A << /S /GoToE /D (Chapter 1) >>", "/A << /S /GoToE /D (Chapter 1) /T 54 0 R >>",
+                "/A << /S /GoTo /D [3 0 R /Fit] /Next 7 >>"
+            };
+            for (int i = 0; i < untagged.Length; i++)
+                edits.Add(70 + i, "<< /Type /Annot /Subtype /Link /P 3 0 R /Rect [20 25 110 40] " + untagged[i] + " >>");
+            var added = Enumerable.Range(70, untagged.Length).Select(id => id + " 0 R");
+            edits[3] = pdf.Replace(page, "Annots", "[" + string.Join(" ", valid.Concat(added)) + "]");
+            File.WriteAllBytes(Path.Combine(output, "link-review.pdf"), pdf.Incremental(edits));
+            edits[53] = "<< /Kids [53 0 R] >>";
+            File.WriteAllBytes(Path.Combine(output, "link-review-cyclic-names.pdf"), pdf.Incremental(edits));
+        }
+
+        private static void WriteAnnotationTabOrderFixtures(ClassicPdf pdf, string output)
+        {
+            const string catalog = "<< /Type /Catalog /Pages 2 0 R /Lang (en) /MarkInfo << /Marked true >> /StructTreeRoot 6 0 R";
+            const string page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 360] /Contents 4 0 R /Annots 50 0 R";
+            const string root = "<< /Type /StructTreeRoot /K 7 0 R /ParentTree << /Nums [10 30 0 R 11 30 0 R 12 31 0 R 13 33 0 R] >> >>";
+            var edits = new Dictionary<int, string> {
+                { 1, catalog + " >>" },
+                { 3, page + " /Tabs /R >>" },
+                { 4, MarkedStream("0.2 0.55 0.8 rg 20 150 180 12 re f\n") },
+                { 6, root },
+                { 7, "<< /Type /StructElem /S /Document /P 6 0 R /Pg 3 0 R /K [30 0 R 33 0 R] >>" },
+                { 30, "<< /Type /StructElem /S /Link /P 7 0 R /Alt (Open report) /K 51 0 R >>" },
+                { 31, "<< /Type /StructElem /S /Form /P 30 0 R /K << /Type /OBJR /Obj 62 0 R >> >>" },
+                { 33, "<< /Type /StructElem /S /Annot /P 7 0 R /K << /Type /OBJR /Pg null /Obj 63 0 R >> >>" },
+                { 50, "[61 0 R 64 0 R 60 0 R 63 0 R 62 0 R]" },
+                { 51, "[<< /Type /OBJR /Obj 60 0 R >> 31 0 R 52 0 R]" },
+                { 52, "<< /Type /OBJR /Pg 3 0 R /Obj 61 0 R >>" },
+                { 60, "<< /Type /Annot /Subtype /Link /P 3 0 R /Rect [20 235 100 255] /StructParent 10 /Dest [3 0 R /Fit] >>" },
+                { 61, "<< /Type /Annot /Subtype /Link /P 3 0 R /Rect [160 227 245 253] /StructParent 11 /Dest [3 0 R /Fit] >>" },
+                { 62, "<< /Type /Annot /Subtype /Widget /P 3 0 R /Rect [20 90 100 111] /StructParent 12 /FT /Tx /T (Reference) /V (Fixture) /DA (/F1 12 Tf 0 g) >>" },
+                { 63, "<< /Type /Annot /Subtype /Text /P 3 0 R /Rect [160 85 245 114] /StructParent 13 /Contents (Reviewer note) /Popup 64 0 R >>" },
+                { 64, "<< /Type /Annot /Subtype /Popup /P 3 0 R /Rect [145 110 270 215] /Parent 63 0 R /Open false >>" }
+            };
+            const string form = " /AcroForm << /Fields [62 0 R] /DR << /Font << /F1 5 0 R >> >> /DA (/F1 12 Tf 0 g) >>";
+            edits[1] = catalog + form + " >>";
+            File.WriteAllBytes(Path.Combine(output, "tab-order.pdf"), pdf.Incremental(edits));
+            var pdfTwo = pdf.Incremental(edits);
+            Buffer.BlockCopy(PdfSyntax.Bytes.GetBytes("%PDF-2.0"), 0, pdfTwo, 0, 8);
+            File.WriteAllBytes(Path.Combine(output, "tab-order-pdf2.pdf"), pdfTwo);
+            edits[1] = catalog + form + " /ViewerPreferences << /Direction /R2L >> >>";
+            edits[3] = page + " /Tabs /C >>";
+            edits[2] = "<< /Type /Pages /Kids [3 0 R] /Count 1 /Rotate 90 >>";
+            File.WriteAllBytes(Path.Combine(output, "tab-order-rotated.pdf"), pdf.Incremental(edits));
+            edits.Remove(2);
+            edits[3] = page + " >>";
+            edits[1] = catalog + form + " >>";
+            var pdfOld = pdf.Incremental(edits);
+            Buffer.BlockCopy(PdfSyntax.Bytes.GetBytes("%PDF-1.4"), 0, pdfOld, 0, 8);
+            File.WriteAllBytes(Path.Combine(output, "tab-order-legacy.pdf"), pdfOld);
+            edits[1] = catalog + form + " /Version /1.7 >>";
+            var pdfOverride = pdf.Incremental(edits);
+            Buffer.BlockCopy(PdfSyntax.Bytes.GetBytes("%PDF-1.4"), 0, pdfOverride, 0, 8);
+            File.WriteAllBytes(Path.Combine(output, "tab-order-override.pdf"), pdfOverride);
+            edits[1] = catalog + form + " >>";
+            edits[3] = page + " /Tabs /S >>";
+            edits[6] = root.Replace("12 31 0 R", "12 null");
+            File.WriteAllBytes(Path.Combine(output, "tab-order-missing-owner.pdf"), pdf.Incremental(edits));
+            edits[6] = root;
+            edits[50] = "[61 0 R 64 0 R 60 0 R 63 0 R 62 0 R 60 0 R]";
+            File.WriteAllBytes(Path.Combine(output, "tab-order-duplicate.pdf"), pdf.Incremental(edits));
+            edits[50] = "[61 0 R 64 0 R 60 0 R 63 0 R 62 0 R]";
+            edits[1] = catalog + " /AcroForm << /Fields [62 0 R] /XFA 65 0 R >> >>";
+            edits[65] = MarkedStream("<xfa/>\n");
+            File.WriteAllBytes(Path.Combine(output, "tab-order-xfa.pdf"), pdf.Incremental(edits));
+            edits[1] = catalog + form + " >>";
+            edits[65] = "<< /Type /Sig /ByteRange [0 1 2 3] >>";
+            File.WriteAllBytes(Path.Combine(output, "tab-order-signed.pdf"), pdf.Incremental(edits));
+
+            edits.Remove(65);
+            edits[1] = "<< /Type /Catalog /Pages 2 0 R /Lang (en) >>";
+            edits[3] = page + " /Tabs /A >>";
+            edits[50] = "[70 0 R 71 0 R]";
+            edits[70] = "<< /Type /Annot /Subtype /Square /P 3 0 R /Rect [20 20 100 100] /F 4 /AP << /N 72 0 R >> >>";
+            edits[71] = "<< /Type /Annot /Subtype /Square /P 3 0 R /Rect [40 40 120 120] /F 4 /AP << /N 73 0 R >> >>";
+            const string appearance = " /Type /XObject /Subtype /Form /BBox [0 0 80 80] /Resources << >>";
+            edits[72] = MarkedStream("0 0 1 rg 0 0 80 80 re f\n", appearance);
+            edits[73] = MarkedStream("1 0 0 rg 0 0 80 80 re f\n", appearance);
+            var painted = pdf.Incremental(edits);
+            Buffer.BlockCopy(PdfSyntax.Bytes.GetBytes("%PDF-2.0"), 0, painted, 0, 8);
+            File.WriteAllBytes(Path.Combine(output, "tab-order-overlap.pdf"), painted);
+            edits[50] = "[71 0 R 70 0 R]";
+            var reversed = pdf.Incremental(edits);
+            Buffer.BlockCopy(PdfSyntax.Bytes.GetBytes("%PDF-2.0"), 0, reversed, 0, 8);
+            File.WriteAllBytes(Path.Combine(output, "tab-order-overlap-reversed.pdf"), reversed);
+        }
+
+        private static void WriteAccessibleFormFixtures(ClassicPdf pdf, string output)
+        {
+            const string catalog = "<< /Type /Catalog /Pages 2 0 R /Lang (en) /MarkInfo << /Marked true >> /StructTreeRoot 6 0 R " +
+                "/AcroForm << /Fields [14 0 R 62 0 R 63 0 R] /DR << /Font << /F1 5 0 R >> >> /DA (/F1 12 Tf 0 g) >> >>";
+            const string root = "<< /Type /StructTreeRoot /K 7 0 R /ParentTree << /Nums [10 30 0 R 11 null 12 33 0 R] >> >>";
+            var edits = new Dictionary<int, string> {
+                { 1, catalog },
+                { 3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 360] /Contents 4 0 R /Annots [60 0 R 61 0 R 62 0 R 63 0 R 64 0 R] >>" },
+                { 4, MarkedStream("0.2 0.55 0.8 rg 20 150 180 12 re f\n") },
+                { 6, root },
+                { 7, "<< /Type /StructElem /S /Document /P 6 0 R /Pg 3 0 R /K [30 0 R 31 0 R 32 0 R 33 0 R] >>" },
+                { 14, "<< /T (Customer) /FT /Tx /TU (Group tooltip) /Kids [42 0 R 43 0 R] >>" },
+                { 30, "<< /Type /StructElem /S /Form /P 7 0 R /K << /Type /OBJR /Obj 60 0 R >> >>" },
+                { 31, "<< /Type /StructElem /S /Form /P 7 0 R >>" },
+                { 32, "<< /Type /StructElem /S /Form /P 7 0 R /K << /Type /OBJR /Obj 62 0 R >> >>" },
+                { 33, "<< /Type /StructElem /S /Form /P 7 0 R /Alt (Tagged field description) /K << /Type /OBJR /Obj 63 0 R >> >>" },
+                { 42, "<< /Parent 14 0 R /T (Name) /TU <FEFF004E006F006D00E9> /TM (export_name) /V (PRIVATE ENTRY) /Kids [60 0 R 61 0 R] >>" },
+                { 43, "<< /Parent 14 0 R /T (Optional) >>" },
+                { 60, "<< /Type /Annot /Subtype /Widget /Parent 42 0 R /P 3 0 R /Rect [20 250 110 270] /StructParent 10 >>" },
+                { 61, "<< /Type /Annot /Subtype /Widget /Parent 42 0 R /P 3 0 R /Rect [140 250 230 270] >>" },
+                { 62, "<< /Type /Annot /Subtype /Widget /P 3 0 R /Rect [20 195 110 220] /FT /Btn /Ff 65536 /T (Send) " +
+                    "/TU (Action help) /MK << /CA (Send request) >> /Contents (Button description) /AA << /U << /S /JavaScript /JS (PRIVATE ACTION) >> >> /StructParent 11 >>" },
+                { 63, "<< /Type /Annot /Subtype /Widget /P 3 0 R /Rect [140 195 230 220] /FT /Tx /T (InternalOnly) /StructParent 12 >>" },
+                { 64, "<< /Type /Annot /Subtype /Widget /P 3 0 R /Rect [20 90 110 110] >>" }
+            };
+            File.WriteAllBytes(Path.Combine(output, "accessible-form.pdf"), pdf.Incremental(edits));
+            edits[6] = "<< /Type /StructTreeRoot /K 7 0 R /ParentTree 50 0 R >>";
+            edits[50] = "<< /Nums [10 30 0 R 11 null 12 33 0 R] >>";
+            File.WriteAllBytes(Path.Combine(output, "accessible-form-indirect.pdf"), pdf.Incremental(edits));
+            edits.Remove(50);
+            edits[6] = root;
+            edits[43] = "<< /Parent 14 0 R /T (Optional) /Kids [14 0 R] >>";
+            File.WriteAllBytes(Path.Combine(output, "accessible-form-cycle.pdf"), pdf.Incremental(edits));
+            edits[43] = "<< /Parent 14 0 R /T (Name) >>";
+            File.WriteAllBytes(Path.Combine(output, "accessible-form-duplicate.pdf"), pdf.Incremental(edits));
+            edits[43] = "<< /Parent 14 0 R /T (Optional) >>";
+            edits[6] = root.Replace("11 null", "11 30 0 R");
+            File.WriteAllBytes(Path.Combine(output, "accessible-form-conflict.pdf"), pdf.Incremental(edits));
+            edits[6] = "<< /Type /StructTreeRoot /K 7 0 R >>";
+            foreach (int number in new[] { 30, 32, 33 }) edits[number] = "<< /Type /StructElem /S /Form /P 7 0 R >>";
+            foreach (int number in new[] { 60, 62, 63 })
+                edits[number] = edits[number].Replace(" /StructParent " + (number == 60 ? 10 : number == 62 ? 11 : 12), "");
+            File.WriteAllBytes(Path.Combine(output, "accessible-form-no-tree.pdf"), pdf.Incremental(edits));
+        }
+
+        private static string MarkedStream(string content, string fields = "")
+        {
+            return "<< /Length " + content.Length.ToString(CultureInfo.InvariantCulture) + fields + " >>\nstream\n" + content + "endstream";
         }
 
         private static void WriteSpanFixtures(ClassicPdf pdf, string output)

@@ -66,6 +66,7 @@ namespace Pagivault.Windows
         public int ColSpan { get; set; }
         public int TargetNumber { get; set; }
         public int TargetGeneration { get; set; }
+        public int? Mcid { get; set; }
         public int Page { get; set; }
         public double X { get; set; }
         public double Y { get; set; }
@@ -130,6 +131,7 @@ namespace Pagivault.Windows
         public int Number { get; set; }
         public int Generation { get; set; }
         public string Format { get; set; }
+        public string Approval { get; set; }
         public bool Visual { get; set; }
         public bool CheckVisualDraft { get; set; }
         public TextArea Region { get; set; }
@@ -417,8 +419,35 @@ namespace Pagivault.Windows
 
         internal async Task SaveOcrCopy(string destination, CancellationToken cancellation)
         {
+            await SaveVerifiedCopy("ocr-copy", destination, new WorkerRequest { Page = -1 }, cancellation);
+        }
+
+        internal async Task SaveSearchableScan(string destination, int page, CancellationToken cancellation)
+        {
+            if (Count > 0) throw new InvalidDataException("Save and reopen your draft before adding searchable OCR.");
+            if (!string.Equals(Path.GetExtension(destination), ".pdf", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Choose a .pdf filename for the searchable copy.");
+            await SaveVerifiedCopy("ocr-searchable", destination, new WorkerRequest { Page = page }, cancellation);
+        }
+
+        internal Task<AutoTagReport> PreviewAutoTags(CancellationToken cancellation)
+        {
+            if (Count > 0) throw new InvalidDataException("Save and reopen your draft before proposing new tags.");
+            return WorkerWire.Request<AutoTagReport>("auto-tag-preview", new WorkerRequest(), source, null, cancellation);
+        }
+
+        internal Task SaveAutoTags(string destination, string approval, CancellationToken cancellation)
+        {
+            if (Count > 0) throw new InvalidDataException("Save and reopen your draft before creating a tagged copy.");
+            if (!string.Equals(Path.GetExtension(destination), ".pdf", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Choose a .pdf filename for the tagged copy.");
+            return SaveVerifiedCopy("auto-tag", destination, new WorkerRequest { Approval = approval }, cancellation);
+        }
+
+        private async Task SaveVerifiedCopy(string operation, string destination, WorkerRequest request, CancellationToken cancellation)
+        {
             if (File.Exists(destination)) throw new IOException("Choose a new PDF output filename.");
-            var candidate = await WorkerWire.Data("ocr-copy", new WorkerRequest(), source, cancellation);
+            var candidate = await WorkerWire.Data(operation, request, source, cancellation);
             cancellation.ThrowIfCancellationRequested();
             await VerifiedOutput.Publish(destination, candidate, verified =>
             {
@@ -467,12 +496,13 @@ namespace Pagivault.Windows
             }
         }
 
-        internal async Task<string> Text(string operation, CancellationToken cancellation, string format = null, int number = 0, int generation = 0)
+        internal async Task<string> Text(string operation, CancellationToken cancellation, string format = null, int number = 0, int generation = 0, int page = 0)
         {
             var request = Current();
             request.Format = format;
             request.Number = number;
             request.Generation = generation;
+            request.Page = page;
             return WorkerWire.Text(await WorkerWire.Data(operation, request, source, cancellation));
         }
 
@@ -534,6 +564,40 @@ namespace Pagivault.Windows
             var request = Current();
             request.Page = page;
             return WorkerWire.Request<ParentTreePage>("parent-tree", request, source, null, cancellation);
+        }
+
+        internal Task<FormOwnerReport> ReadFormOwners(int page, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = page;
+            return WorkerWire.Request<FormOwnerReport>("form-owners", request, source, null, cancellation);
+        }
+
+        internal Task<AnnotationOwnerReport> ReadAnnotationOwners(int page, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = page;
+            return WorkerWire.Request<AnnotationOwnerReport>("annotation-owners", request, source, null, cancellation);
+        }
+
+        internal Task<FormAccessibilityReport> ReadFormAccessibility(CancellationToken cancellation)
+        {
+            return WorkerWire.Request<FormAccessibilityReport>("form-accessibility", Current(), source, null, cancellation);
+        }
+
+        internal Task<AnnotationTabOrderReport> ReadAnnotationTabOrder(int page, string mode, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = page;
+            request.Format = mode;
+            return WorkerWire.Request<AnnotationTabOrderReport>("annotation-order", request, source, null, cancellation);
+        }
+
+        internal Task<MarkedContentReport> ReadMarkedContent(int page, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = page;
+            return WorkerWire.Request<MarkedContentReport>("marked-content", request, source, null, cancellation);
         }
 
         internal Task<OrphanTagReport> ReadOrphanTags(CancellationToken cancellation)

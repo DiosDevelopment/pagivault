@@ -180,23 +180,35 @@ namespace Pagivault.Windows
         private readonly ClassicPdf document;
         private readonly Dictionary<int, IDictionary<int, string>> pages = new Dictionary<int, IDictionary<int, string>>();
         private readonly Queue<int> cachedPages = new Queue<int>();
+        private int remainingScans;
 
-        internal TaggedTextReader(ClassicPdf document) { this.document = document; }
+        internal TaggedTextReader(ClassicPdf document, int maximumScans = int.MaxValue)
+        {
+            this.document = document;
+            remainingScans = maximumScans;
+        }
 
         internal string Read(PdfTag tag)
         {
             if (tag.Page < 0 || tag.Mcid < 0) return null;
             string actual = DocumentAnalysis.Text(tag.Dictionary.Get("ActualText"));
             if (!string.IsNullOrWhiteSpace(actual)) return actual;
+            return Read(tag.Page, tag.Mcid);
+        }
+
+        internal string Read(int pageIndex, int mcid)
+        {
             IDictionary<int, string> page;
-            if (!pages.TryGetValue(tag.Page, out page))
+            if (!pages.TryGetValue(pageIndex, out page))
             {
+                if (remainingScans == 0) return null;
+                remainingScans--;
                 if (cachedPages.Count == 16) pages.Remove(cachedPages.Dequeue());
-                pages.Add(tag.Page, page = MarkedText.ReadForExport(document, tag.Page));
-                cachedPages.Enqueue(tag.Page);
+                pages.Add(pageIndex, page = MarkedText.ReadForExport(document, pageIndex));
+                cachedPages.Enqueue(pageIndex);
             }
             string text;
-            return page.TryGetValue(tag.Mcid, out text) ? text : null;
+            return page.TryGetValue(mcid, out text) ? text : null;
         }
     }
 }

@@ -1,6 +1,6 @@
 # Third-party notices
 
-The standalone Windows MSI and ZIP ship Pagivault's first-party desktop and CLI executables and the [Pagivault Source-Available License](LICENSE). The MSI adds installation metadata for Windows Installer. The host supplies .NET Framework, Windows Forms, the PDF renderer, AppContainer and Windows Installer. The packages contain no dependency wheels, third-party binaries, model downloads or separate Microsoft runtime redistributable. The optional local classifier uses first-party training examples in the source.
+The standalone Windows MSI and ZIP ship Pagivault's desktop and CLI executables, the [Pagivault Source-Available License](LICENSE) and the [font data notices](FONT_DATA_NOTICES.txt). The standard PDF font reader uses built-in numerical data for advances and glyph assignments. The host supplies .NET Framework, Windows Forms, the PDF renderer, AppContainer and Windows Installer. The packages contain no dependency wheels, third-party binaries, bundled font programs, model downloads or separate Microsoft runtime redistributable. The optional local classifier uses first-party training examples in the source.
 
 The Python reference workbench has separate installation dependencies under the terms below. The [previous Windows redistribution review](docs/decisions/0002-windows-redistribution.md) applies to the former proposal to package those dependencies.
 

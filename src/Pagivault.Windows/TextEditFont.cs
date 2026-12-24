@@ -1,28 +1,20 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Text;
 
 namespace Pagivault.Windows
 {
     internal sealed class TextEditFont
     {
-        private static readonly int[] Helvetica = {
-            278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,
-            556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,
-            1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,
-            667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,
-            333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,
-            556,556,333,500,278,556,500,722,500,500,500,334,260,334,584 };
-        private readonly bool courier;
+        private readonly StandardPdfFont standard;
         private readonly Encoding singleByte;
         private readonly UnicodeFontMap unicode;
         private readonly Dictionary<int, double> widths;
         private readonly double defaultWidth;
         private readonly int codeSize = 1;
 
-        private TextEditFont(bool courier, Encoding singleByte) { this.courier = courier; this.singleByte = singleByte; }
+        private TextEditFont(StandardPdfFont standard) { this.standard = standard; }
 
         private TextEditFont(UnicodeFontMap unicode, Encoding singleByte, Dictionary<int, double> widths, double defaultWidth, int codeSize)
         {
@@ -78,7 +70,8 @@ namespace Pagivault.Windows
             if (!type1 && !ClassicPdf.Named(font.Get("Subtype"), "TrueType")) return null;
             var encoding = pdf.Dereference(font.Get("Encoding"));
             if (encoding != null && encoding.Entries != null && encoding.Get("Differences") == null)
-                encoding = encoding.Get("BaseEncoding");
+                encoding = pdf.Dereference(encoding.Get("BaseEncoding"));
+            if (encoding != null && encoding.Kind == "null") encoding = null;
             var winAnsi = ClassicPdf.Named(encoding, "WinAnsiEncoding")
                 ? Encoding.GetEncoding(1252, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback) : null;
             var mapRef = font.Get("ToUnicode");
@@ -95,22 +88,17 @@ namespace Pagivault.Windows
                 foreach (var item in explicitWidths.Items) widths.Add(first++, CheckWidth(item.Real()));
                 return new TextEditFont(map, winAnsi, widths, 0, 1);
             }
-            if (!type1 || font.Get("FontDescriptor") != null || mapRef != null ||
-                (encoding != null && winAnsi == null && !encoding.IsName("StandardEncoding"))) return null;
-            if (ClassicPdf.Named(font.Get("BaseFont"), "Helvetica")) return new TextEditFont(false, winAnsi);
-            var name = font.Get("BaseFont");
-            if (name != null && name.Kind == "name" && new[] { "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique" }.Contains(name.Text))
-                return new TextEditFont(true, winAnsi);
-            return null;
+            if (!type1 || font.Get("FontDescriptor") != null || mapRef != null) return null;
+            var standard = StandardPdfFont.Open(font.Get("BaseFont"), encoding);
+            return standard == null ? null : new TextEditFont(standard);
         }
 
         internal string Decode(byte[] data)
         {
+            if (standard != null) return standard.Decode(data);
             if (data.Length % codeSize != 0) return null;
-            if (widths == null && !data.All(ch => singleByte == null ? IsPlain(ch) : ch >= 32 && ch <= 126)) return null;
-            if (widths != null)
-                for (int i = 0; i < data.Length; i += codeSize)
-                    if (Width(Code(data, i)) <= 0) return null;
+            for (int i = 0; i < data.Length; i += codeSize)
+                if (Width(Code(data, i)) <= 0) return null;
             try
             {
                 if (unicode != null) return unicode.Decode(data);
@@ -121,6 +109,7 @@ namespace Pagivault.Windows
 
         internal byte[] Encode(string value)
         {
+            if (standard != null) return standard.Encode(value);
             try
             {
                 byte[] encoded = unicode != null ? unicode.EncodeSingleCharacters(value) :
@@ -141,13 +130,10 @@ namespace Pagivault.Windows
 
         private double Width(int code)
         {
-            if (widths == null) return courier ? 600 : Helvetica[code - 32];
+            if (standard != null) return standard.Width(code);
             double width;
             return widths.TryGetValue(code, out width) ? width : defaultWidth;
         }
-
-        // StandardEncoding assigns these two ASCII codes typographic quotes.
-        private static bool IsPlain(byte value) { return value >= 32 && value <= 126 && value != 39 && value != 96; }
 
         private static double CheckWidth(double value)
         {
