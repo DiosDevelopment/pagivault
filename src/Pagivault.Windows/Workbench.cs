@@ -146,7 +146,7 @@ namespace Pagivault.Windows
             };
             pageView.MouseDown += delegate(object sender, MouseEventArgs e)
             {
-                if (!busy && e.Button == MouseButtons.Left && (markupTool == "box" || markupTool == "region"))
+                if (!busy && e.Button == MouseButtons.Left && UsesPageDrag(markupTool))
                 {
                     dragStart = e.Location;
                     pageView.Capture = true;
@@ -343,12 +343,14 @@ namespace Pagivault.Windows
             AddMenu(file, "Make an &OCR editing copy…", MakeOcrCopy);
             AddMenu(file, "Save searchable &scan…", () => SaveSearchableScan(false));
             AddMenu(file, "Save scan with searchable current &page…", () => SaveSearchableScan(true));
+            AddMenu(file, "Save a searchable scan &region…", () => ArmPageTool("searchable-region"));
             AddMenu(file, "&Close document", CloseTab, Keys.Control | Keys.W);
             menu.Items.Add(file);
             var edits = editMenu = new ToolStripMenuItem("&Edit");
             AddMenu(edits, "Edit &page text", TogglePageText, Keys.Control | Keys.E);
             AddMenu(edits, "Show &OCR text only", RecognizePageText, Keys.Control | Keys.Shift | Keys.E);
             AddMenu(edits, "&Replace text in area…", () => ArmPageTool("region"), Keys.Control | Keys.Shift | Keys.R);
+            AddMenu(edits, "Add chapter bookmark…", AddChapter);
             edits.DropDownItems.Add(new ToolStripSeparator());
             AddMenu(edits, "Figure &description", EditFigure);
             AddMenu(edits, "Change &heading level…", EditHeadingLevel);
@@ -394,11 +396,15 @@ namespace Pagivault.Windows
             }
             view.DropDownItems.Add(jump);
             AddMenu(view, "Preview tagged &reading order", PreviewSemanticReadingOrder);
+            AddMenu(view, "PDF &chapters…", ShowChapters);
             AddMenu(view, "Fit &page", () => FitPage(false));
             AddMenu(view, "Fit &width", () => FitPage(true));
             AddMenu(view, "&Rotate page", () => Navigate(page, zoom, (rotation + 90) % 360));
             menu.Items.Add(view);
             var assist = new ToolStripMenuItem("&Tools");
+            AddMenu(assist, "Inspect image &DPI…", InspectImageDpi);
+            AddMenu(assist, "Inspect PDF page image DPI", InspectPageImageDpi);
+            AddMenu(assist, "Recognize te&xt in an area…", () => ArmPageTool("recognize-region"));
             AddMenu(assist, "Browse PDF &objects…", BrowsePdfObjects);
             AddMenu(assist, "Inspect table &grid", InspectTableGrid);
             AddMenu(assist, "Export tagged table…", ExportTaggedTable);
@@ -1137,6 +1143,130 @@ namespace Pagivault.Windows
             await PickStructureTag(matches, "Matching structure tags");
         }
 
+        private Task AddChapter()
+        {
+            if (!CanInspect || busy) return Task.FromResult(0);
+            string title = Prompt("Chapter title for page " + (page + 1), null, 200);
+            return string.IsNullOrWhiteSpace(title) ? Task.FromResult(0) :
+                ApplyEdit(new WorkerEdit { Kind = "add-chapter", Page = page, Value = title.Trim() });
+        }
+
+        private async Task ShowChapters()
+        {
+            if (!CanInspect || busy) return;
+            PdfChapter[] chapters = null;
+            await Perform("Reading PDF chapters…", async delegate
+            {
+                chapters = WorkerWire.Deserialize<PdfChapter[]>(await document.Text("chapters", Token));
+            });
+            if (chapters == null) return;
+            if (chapters.Length == 0) { status.Text = "This PDF has no chapter bookmarks."; return; }
+            int? destination = null;
+            using (var dialog = new Form { Text = "PDF chapters", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(530, 340), MinimumSize = new Size(390, 220), Font = Font, ShowInTaskbar = false })
+            {
+                var choices = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, HorizontalScrollbar = true,
+                    FormattingEnabled = true, AccessibleName = "Chapter bookmarks" };
+                choices.Format += (sender, args) =>
+                {
+                    var chapter = (PdfChapter)args.ListItem;
+                    args.Value = new string(' ', chapter.Depth * 3) + chapter.Title + "  ·  " +
+                        (chapter.Page.HasValue ? "Page " + chapter.Page.Value : "No local destination");
+                };
+                choices.Items.AddRange(chapters);
+                var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 45, Padding = new Padding(6) };
+                var go = new Button { Text = "Go to page", AutoSize = true, DialogResult = DialogResult.OK };
+                var close = new Button { Text = "Close", AutoSize = true, DialogResult = DialogResult.Cancel };
+                choices.SelectedIndexChanged += delegate
+                {
+                    var chapter = choices.SelectedItem as PdfChapter;
+                    go.Enabled = chapter != null && chapter.Page.HasValue;
+                };
+                choices.DoubleClick += delegate { go.PerformClick(); };
+                choices.SelectedIndex = 0;
+                footer.Controls.AddRange(new Control[] { go, close });
+                dialog.Controls.Add(choices);
+                dialog.Controls.Add(footer);
+                dialog.AcceptButton = go;
+                dialog.CancelButton = close;
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                if (dialog.ShowDialog(this) == DialogResult.OK) destination = ((PdfChapter)choices.SelectedItem).Page;
+            }
+            if (destination.HasValue) await Navigate(destination.Value - 1, zoom);
+        }
+
+        private async Task InspectImageDpi()
+        {
+            if (busy) return;
+            string file;
+            using (var picker = new OpenFileDialog { Title = "Choose an image to inspect",
+                Filter = "Supported images|*.tif;*.tiff;*.btf;*.jpg;*.jpeg;*.png;*.bmp;*.gif|All files|*.*" })
+            {
+                if (picker.ShowDialog(this) != DialogResult.OK) return;
+                file = picker.FileName;
+            }
+            ImageResolutionReport report = null;
+            await Perform("Reading image resolution metadata…", async delegate
+            {
+                var bytes = await Task.Run(() => ClassicPdf.ReadFile(file), Token);
+                report = await WorkerWire.Request<ImageResolutionReport>("image-info", null, bytes, null, Token);
+            });
+            if (report == null) return;
+            var text = new StringBuilder(Path.GetFileName(file)).AppendLine().AppendLine(report.Format);
+            foreach (var frame in report.Frames)
+            {
+                text.AppendLine().Append("Frame ").Append(frame.Frame).Append("  ·  ").Append(frame.Width).Append(" × ")
+                    .Append(frame.Height).AppendLine(" pixels");
+                if (frame.Source == null) text.AppendLine("Physical resolution unspecified");
+                else text.Append(frame.Source).Append("  ·  ").AppendLine(FormatImageDpi(frame.DpiX, frame.DpiY));
+                if (frame.ExifDpiX.HasValue || frame.ExifDpiY.HasValue)
+                    text.Append("EXIF  ·  ").AppendLine(FormatImageDpi(frame.ExifDpiX, frame.ExifDpiY));
+            }
+            using (var dialog = new Form { Text = "Image resolution", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(490, 305), MinimumSize = new Size(350, 200), ShowInTaskbar = false, Font = Font })
+            {
+                var body = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true,
+                    ScrollBars = ScrollBars.Vertical, AccessibleName = "Image resolution metadata", Text = text.ToString() };
+                var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 45, Padding = new Padding(6) };
+                var close = new Button { Text = "Close", AutoSize = true, DialogResult = DialogResult.Cancel };
+                footer.Controls.Add(close);
+                dialog.Controls.Add(body);
+                dialog.Controls.Add(footer);
+                dialog.CancelButton = close;
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                dialog.ShowDialog(this);
+            }
+        }
+
+        private static string FormatImageDpi(double? x, double? y)
+        {
+            return (x.HasValue ? x.Value.ToString("0.####") : "unspecified") + " × " +
+                (y.HasValue ? y.Value.ToString("0.####") : "unspecified") + " DPI";
+        }
+
+        private Task InspectPageImageDpi()
+        {
+            if (!CanInspect || busy) return Task.FromResult(0);
+            return Perform("Calculating image DPI from page placements…", async delegate
+            {
+                var report = WorkerWire.Deserialize<PdfImageDpiReport>(await document.Text("pdf-image-dpi", Token, page: page));
+                var text = new StringBuilder();
+                foreach (var image in report.Images)
+                {
+                    text.Append(image.Image).Append("  ·  ").Append(image.Width).Append(" × ").Append(image.Height).AppendLine(" pixels");
+                    text.Append(image.WidthInches.ToString("0.######")).Append(" × ").Append(image.HeightInches.ToString("0.######"))
+                        .Append(" in  ·  ").AppendLine(FormatImageDpi(image.DpiX, image.DpiY));
+                    text.Append("Content ").Append(image.Scope).Append(" at byte ").AppendLine(image.Offset.ToString()).AppendLine();
+                }
+                if (report.Images.Count == 0 && report.Complete) text.AppendLine("No inspected image placements on this page.");
+                if (!report.Complete) text.AppendLine(report.Notice);
+                SetDetails("Effective image DPI  ·  Page " + report.Page, text.ToString());
+                status.Text = report.Complete ? "Image placement inspection complete." : "Image placement inspection is incomplete.";
+            });
+        }
+
         private async Task ChooseStructureTag(string category)
         {
             if (busy || !CanInspect) return;
@@ -1454,15 +1584,26 @@ namespace Pagivault.Windows
 
         private Task ArmPageTool(string tool)
         {
-            if (!CanInspect || busy) return Task.FromResult(0);
+            if (document == null || busy || (!CanInspect && tool != "recognize-region")) return Task.FromResult(0);
+            if ((tool == "recognize-region" || tool == "searchable-region") && document.Count > 0)
+            {
+                status.Text = "Save and reopen the draft before recognizing a region.";
+                return Task.FromResult(0);
+            }
             ClearMarkup();
             SetPageTextMode(false);
             markupTool = tool;
             pageView.Cursor = Cursors.Cross;
             status.Text = tool == "note" ? "Click the page to place a text note. Esc cancels." :
                 tool == "region" ? "Draw a tight box around the text to replace. Esc cancels." :
+                tool == "recognize-region" || tool == "searchable-region" ? "Draw a box around the text to recognize. Esc cancels." :
                 "Drag inside the page to draw a box. Esc cancels.";
             return Task.FromResult(0);
+        }
+
+        private static bool UsesPageDrag(string tool)
+        {
+            return tool == "box" || tool == "region" || tool == "recognize-region" || tool == "searchable-region";
         }
 
         private void ClearMarkup()
@@ -1499,7 +1640,7 @@ namespace Pagivault.Windows
             if (editTextMode) { EditInline(TextAt(at)); return; }
             string tool = markupTool;
             if (tool == null) { await PickMarkedContent(at); return; }
-            if (tool == "box" || tool == "region")
+            if (UsesPageDrag(tool))
             {
                 if (!dragStart.HasValue) return;
                 var rect = DragRectangle(dragStart.Value, at);
@@ -1510,6 +1651,12 @@ namespace Pagivault.Windows
                 var bounds = RectangleF.FromLTRB(Math.Min(first.X, last.X), Math.Min(first.Y, last.Y),
                     Math.Max(first.X, last.X), Math.Max(first.Y, last.Y));
                 if (tool == "region") await ReplaceTextRegion(rect, bounds);
+                else if (tool == "recognize-region" || tool == "searchable-region")
+                {
+                    var region = new TextArea { X = bounds.X, Y = bounds.Y, Width = bounds.Width, Height = bounds.Height };
+                    if (tool == "searchable-region") await SaveSearchableScan(true, region);
+                    else await RecognizeSelectedRegion(region);
+                }
                 else await ApplyEdit(new WorkerEdit { Kind = "box", Page = page, X = bounds.X, Y = bounds.Y,
                     Width = bounds.Width, Height = bounds.Height });
             }
@@ -1522,6 +1669,17 @@ namespace Pagivault.Windows
                 if (!string.IsNullOrWhiteSpace(note))
                     await ApplyEdit(new WorkerEdit { Kind = "note", Page = page, X = point.X, Y = point.Y, Value = note });
             }
+        }
+
+        private Task RecognizeSelectedRegion(TextArea region)
+        {
+            return Perform("Recognizing the selected area…", async delegate
+            {
+                var lines = await document.RecognizeText(page, Token, region);
+                string text = string.Join(Environment.NewLine, lines.Select(line => line.Text));
+                SetDetails("Recognized text in selected area", lines.Length == 0 ? "No English text found in the selected area." : text);
+                status.Text = lines.Length == 0 ? "No text found in the selected area." : "OCR text is in the Inspector.";
+            });
         }
 
         private async Task ReplaceTextRegion(Rectangle pixels, RectangleF bounds)
@@ -1924,7 +2082,7 @@ namespace Pagivault.Windows
             }
         }
 
-        private async Task SaveSearchableScan(bool currentPageOnly)
+        private async Task SaveSearchableScan(bool currentPageOnly, TextArea region = null)
         {
             if (document == null || busy) return;
             if (!CanInspect || document.Count > 0)
@@ -1935,6 +2093,7 @@ namespace Pagivault.Windows
             }
             int requested = currentPageOnly ? page : -1;
             string suffix = currentPageOnly ? "-searchable-page-" + (page + 1) : "-searchable";
+            if (region != null) suffix += "-region";
             using (var destination = new SaveFileDialog
             {
                 Title = "Save searchable scan as a new PDF",
@@ -1945,7 +2104,7 @@ namespace Pagivault.Windows
                 if (destination.ShowDialog(this) != DialogResult.OK) return;
                 await Perform("Recognizing and verifying scan text…", async delegate
                 {
-                    await document.SaveSearchableScan(destination.FileName, requested, Token);
+                    await document.SaveSearchableScan(destination.FileName, requested, Token, region);
                     status.Text = "Searchable PDF saved. Review recognized text after opening the copy.";
                 });
             }
@@ -2969,6 +3128,33 @@ namespace Pagivault.Windows
             await LoadDocument(input);
             if (tree.Nodes.Count != 1 || document.Snapshot.PageCount != 1 || !details.Text.Contains("Engineering fixture"))
                 throw new InvalidDataException("Desktop did not load the expected fixture.");
+            var publication = Path.Combine(folder, "publication-tools-source.pdf");
+            if (File.Exists(publication))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(publication);
+                await InspectPageImageDpi();
+                if (!details.Text.Contains("150 × 200 DPI") || !details.Text.Contains("Inline image"))
+                    throw new InvalidDataException("The desktop did not show effective DPI for the existing image placements.");
+                await AnswerSmokePrompt("Chapter title for page 1", "Desktop chapter", AddChapter);
+                bool listed = false;
+                await UseSmokeDialog("PDF chapters", dialog =>
+                {
+                    var chapters = dialog.Controls.OfType<ListBox>().Single();
+                    chapters.SelectedIndex = chapters.Items.Count - 1;
+                    listed = chapters.Items.Count == 4 && chapters.GetItemText(chapters.SelectedItem).Contains("Desktop chapter");
+                    ((Button)dialog.AcceptButton).PerformClick();
+                }, ShowChapters);
+                if (!listed || document.Count != 1 || page != 0) throw new InvalidDataException("The desktop chapter draft was not navigable.");
+                var target = Path.Combine(folder, "workbench-chapter.pdf");
+                await document.Save(target, CancellationToken.None);
+                if (new PdfChapters(new ClassicPdf(ClassicPdf.ReadFile(target))).Rows.Last().Title != "Desktop chapter")
+                    throw new InvalidDataException("The desktop chapter did not survive verified Save As.");
+                await ChangeHistory(false);
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+                Console.WriteLine("Desktop image DPI and chapter inspection, authoring and Save As passed.");
+            }
             var contentFixture = Path.Combine(folder, "marked-content-scopes.pdf");
             if (File.Exists(contentFixture))
             {
@@ -3492,6 +3678,14 @@ namespace Pagivault.Windows
                 await LoadDocument(scanned);
                 if (directTextAreas.Length != 0 || editTextMode)
                     throw new InvalidDataException("Raster fixture unexpectedly entered direct page text mode.");
+                await Navigate(0, 1, 90);
+                await ArmPageTool("recognize-region");
+                // The title at x=6…75% and y=16…33% moves to x=67…84%, y=6…75% at 90 degrees.
+                dragStart = Point.Round(new PointF(.67f * pageView.Width, .06f * pageView.Height));
+                await UsePageTool(Point.Round(new PointF(.84f * pageView.Width, .75f * pageView.Height)));
+                if (details.Text.Trim() != "SCANNED ENGLISH TEXT" || document.Count != 0 || markupTool != null)
+                    throw new InvalidDataException("The rotated desktop region did not recognize just the selected text.");
+                await Navigate(0, 1, 0);
                 await TogglePageText();
                 var line = pageView.TextAreas.Single(item => item.Text.Equals("SCANNED ENGLISH TEXT", StringComparison.OrdinalIgnoreCase));
                 if (!line.FromOcr || !editTextMode)

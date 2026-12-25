@@ -54,7 +54,7 @@ namespace Pagivault.Windows
         }
     }
 
-    internal sealed class PdfSyntax
+    internal sealed partial class PdfSyntax
     {
         internal static readonly Encoding Bytes = Encoding.GetEncoding(28591);
         private readonly byte[] data;

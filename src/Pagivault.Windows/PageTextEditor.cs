@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using Transform = Pagivault.Windows.PdfTransform;
 
 namespace Pagivault.Windows
 {
@@ -27,18 +28,6 @@ namespace Pagivault.Windows
             internal readonly StringBuilder Text = new StringBuilder();
             internal string Replacement;
             internal byte[] Bytes;
-        }
-
-        private struct Transform
-        {
-            internal double A, B, C, D, X, Y;
-            internal static Transform Identity { get { return new Transform { A = 1, D = 1 }; } }
-            internal Transform Then(Transform inner)
-            {
-                return new Transform { A = A * inner.A + C * inner.B, B = B * inner.A + D * inner.B,
-                    C = A * inner.C + C * inner.D, D = B * inner.C + D * inner.D,
-                    X = A * inner.X + C * inner.Y + X, Y = B * inner.X + D * inner.Y + Y };
-            }
         }
 
         private struct TextState
@@ -95,7 +84,7 @@ namespace Pagivault.Windows
                 var fonts = resources == null ? null : source.Dereference(resources.Get("Font"));
                 if (!planTags && (fonts == null || fonts.Entries == null)) return;
                 content = source.PageContentBytes(page);
-                if (content != null) Scan(fonts, width, height, planTags && resources != null ? source.Dereference(resources.Get("XObject")) : null);
+                if (content != null) Scan(fonts, width, height, resources);
             }
             catch (InvalidDataException) { lines.Clear(); figures.Clear(); foreignMarks = true; }
         }
@@ -169,8 +158,9 @@ namespace Pagivault.Windows
             return reference;
         }
 
-        private void Scan(PdfValue fonts, double width, double height, PdfValue xobjects)
+        private void Scan(PdfValue fonts, double width, double height, PdfValue resources)
         {
+            var xobjects = planTags && resources != null ? source.Dereference(resources.Get("XObject")) : null;
             var blocked = new HashSet<int>(PdfEdits.Flatten(source.Tags).Where(tag => tag.Page == page &&
                 tag.Dictionary.Get("ActualText") != null && tag.Mcid >= 0).Select(tag => tag.Mcid));
             var syntax = new PdfSyntax(content, 0, content.Length);
@@ -222,7 +212,13 @@ namespace Pagivault.Windows
                 string op = value.Text;
                 switch (op)
                 {
-                    case "BI": throw Invalid();
+                    case "BI":
+                        if (line != null || operands.Count != 0) throw Invalid();
+                        syntax.ReadInlineImage(source, resources);
+                        if (planTags && marked.Count == 0)
+                            AddTagFigure(state.Canvas, width, height, value.Start, value.Start, syntax.Position);
+                        break;
+                    case "ID": case "EI": throw Invalid();
                     case "q": if (graphics.Count >= 48 || line != null) throw Invalid(); graphics.Push(state); break;
                     case "Q": if (graphics.Count == 0 || line != null) throw Invalid(); state = graphics.Pop(); break;
                     case "cm": if (line != null) throw Invalid(); state.Canvas = state.Canvas.Then(Matrix(operands)); break;
@@ -331,8 +327,8 @@ namespace Pagivault.Windows
                         else if (planTags && marked.Count == 0 && xobjects != null && operands.Count == 1 && operands[0].Kind == "name")
                         {
                             var image = source.Dereference(xobjects.Get(operands[0].Text));
-                            if (image != null && ClassicPdf.Named(image.Get("Subtype"), "Image") && figures.Count < 200)
-                                AddTagFigure(state.Canvas, width, height, operands[0], value);
+                            if (image != null && ClassicPdf.Named(image.Get("Subtype"), "Image"))
+                                AddTagFigure(state.Canvas, width, height, operands[0].Start, value.Start, value.End);
                         }
                         break;
                     case "g": case "rg": case "k": case "G": case "RG": case "K":
@@ -412,15 +408,16 @@ namespace Pagivault.Windows
             }
         }
 
-        private void AddTagFigure(Transform matrix, double width, double height, PdfValue operand, PdfValue op)
+        private void AddTagFigure(Transform matrix, double width, double height, int start, int paint, int end)
         {
+            if (figures.Count >= 200) return;
             var xs = new[] { matrix.X, matrix.X + matrix.A, matrix.X + matrix.C, matrix.X + matrix.A + matrix.C };
             var ys = new[] { matrix.Y, matrix.Y + matrix.B, matrix.Y + matrix.D, matrix.Y + matrix.B + matrix.D };
             double left = Math.Max(0, xs.Min() - leftEdge), right = Math.Min(width, xs.Max() - leftEdge);
             double top = Math.Max(0, height - ys.Max() + bottomEdge), bottom = Math.Min(height, height - ys.Min() + bottomEdge);
             if (right > left && bottom > top)
                 figures.Add(new TagPaint { Bounds = ViewBounds(left, top, right, bottom, width, height),
-                    Start = operand.Start, End = op.End, Offsets = new[] { op.Start }, Image = true });
+                    Start = start, End = end, Offsets = new[] { paint }, Image = true });
         }
 
         private static Transform Matrix(IList<PdfValue> values)

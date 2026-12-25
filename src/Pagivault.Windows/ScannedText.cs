@@ -12,8 +12,19 @@ namespace Pagivault.Windows
 {
     internal static class ScannedText
     {
-        internal static async Task<TextArea[]> Recognize(WindowsRenderer renderer, int page, bool searchable = false)
+        internal static RectangleF Selection(TextArea region)
         {
+            if (region == null || !(region.X >= 0 && region.X < 1 && region.Y >= 0 && region.Y < 1 &&
+                region.Width > 0 && region.Height > 0 && region.X + region.Width <= 1.000001f &&
+                region.Y + region.Height <= 1.000001f))
+                throw new InvalidDataException("Choose a text region inside the PDF page.");
+            return new RectangleF(region.X, region.Y, Math.Min(region.Width, 1 - region.X),
+                Math.Min(region.Height, 1 - region.Y));
+        }
+
+        internal static async Task<TextArea[]> Recognize(WindowsRenderer renderer, int page, bool searchable = false, TextArea region = null)
+        {
+            var selection = region == null ? new RectangleF(0, 0, 1, 1) : Selection(region);
             var language = OcrEngine.AvailableRecognizerLanguages.FirstOrDefault(item =>
                 item.LanguageTag.Equals("en", StringComparison.OrdinalIgnoreCase) ||
                 item.LanguageTag.StartsWith("en-", StringComparison.OrdinalIgnoreCase));
@@ -22,7 +33,8 @@ namespace Pagivault.Windows
                 throw new InvalidDataException("English OCR is unavailable. Enable English optical character recognition in Windows language settings.");
             var result = new List<TextArea>();
             var maximum = (int)Math.Min(OcrEngine.MaxImageDimension - 1, 2800U);
-            using (var bitmap = await renderer.Render(page, renderer.ZoomForRaster(page, 2.5, maximum, 7000000)))
+            using (var bitmap = region == null ? await renderer.Render(page, renderer.ZoomForRaster(page, 2.5, maximum, 7000000)) :
+                await renderer.RenderOcrRegion(page, selection, maximum, 7000000))
             using (var input = new MemoryStream())
             {
                 bitmap.Save(input, ImageFormat.Png);
@@ -61,8 +73,10 @@ namespace Pagivault.Windows
                                 bottom = Math.Min(bitmap.Height, bottom + margin);
                                 if (right <= left || bottom <= top) continue;
                                 result.Add(new TextArea { Id = result.Count + 1, Text = text,
-                                    X = left / bitmap.Width, Y = top / bitmap.Height,
-                                    Width = (right - left) / bitmap.Width, Height = (bottom - top) / bitmap.Height,
+                                    X = selection.X + selection.Width * (left / bitmap.Width),
+                                    Y = selection.Y + selection.Height * (top / bitmap.Height),
+                                    Width = selection.Width * ((right - left) / bitmap.Width),
+                                    Height = selection.Height * ((bottom - top) / bitmap.Height),
                                     PaperColor = searchable ? 0 : PaperColor(bitmap, left, top, right, bottom) });
                             }
                         }

@@ -73,6 +73,9 @@ namespace Pagivault.Windows
             });
             var viewing = await SandboxDocument.Open(fallback, token);
             if (viewing.Snapshot.InspectionError == null) throw new InvalidDataException("The OCR copy source must be viewing-only.");
+            var viewingRegion = await viewing.RecognizeText(0, token, new TextArea { X = .06f, Y = .16f, Width = .69f, Height = .17f });
+            if (viewingRegion.Length != 1 || viewingRegion[0].Text != "SCANNED ENGLISH TEXT")
+                throw new InvalidDataException("Viewing-only regional recognition did not return the selected title.");
             var copyPath = Path.Combine(output, "ocr-editing-copy.pdf");
             await viewing.SaveOcrCopy(copyPath, token);
             var copy = await SandboxDocument.Open(ClassicPdf.ReadFile(copyPath), token);
@@ -81,6 +84,83 @@ namespace Pagivault.Windows
                 throw new InvalidDataException("The reconstructed PDF did not preserve the visible text for OCR editing.");
             Console.WriteLine("Scanned PDF recognized, edited, undone, saved and independently re-recognized in the isolated renderer.");
             await VerifySearchable(output, source, Fixture(rotated: true), token);
+            var inline = Fixture(inline: true);
+            WriteNew(Path.Combine(output, "inline-scan-source.pdf"), inline);
+            var inlineDocument = await SandboxDocument.Open(inline, token);
+            var inlineTarget = Path.Combine(output, "inline-scan-searchable.pdf");
+            await inlineDocument.SaveSearchableScan(inlineTarget, 0, token);
+            var inlineSaved = new ClassicPdf(ClassicPdf.ReadFile(inlineTarget));
+            if (!inlineSaved.Source.Take(inline.Length).SequenceEqual(inline) ||
+                !(MarkedText.ReadUntaggedPage(inlineSaved, 0) ?? "").Contains("SCANNED ENGLISH TEXT") ||
+                MarkedText.ReadUntaggedPage(inlineSaved, 1) != null)
+                throw new InvalidDataException("Searchable OCR failed to preserve the inline scan or exceeded the selected page.");
+            Console.WriteLine("Searchable OCR verified on an inline JPEG scan without changing page pixels.");
+            await VerifyRegions(output, source, Fixture(rotated: true), token);
+        }
+
+        private static async Task VerifyRegions(string output, byte[] straight, byte[] rotated, CancellationToken token)
+        {
+            const string heading = "SCANNED ENGLISH TEXT";
+            const string body = "Second line stays intact.";
+            var head = new TextArea { X = .06f, Y = .16f, Width = .69f, Height = .17f };
+            var lower = new TextArea { X = .06f, Y = .32f, Width = .69f, Height = .19f };
+            foreach (var bytes in new[] { straight, rotated })
+            {
+                bool cropped = bytes == rotated;
+                int page = cropped ? 1 : 0;
+                var document = await SandboxDocument.Open(bytes, token);
+                var first = (await document.RecognizeText(page, token, head)).Single();
+                var second = (await document.RecognizeText(page, token, lower)).Single();
+                var all = await document.RecognizeText(page, token);
+                if (first.Text != heading || second.Text != body || !ScannedText.Selection(head).Contains(first.Bounds) ||
+                    !ScannedText.Selection(lower).Contains(second.Bounds) || !all.Any(line => line.Text == heading) ||
+                    !all.Any(line => line.Text == body))
+                    throw new InvalidDataException("Regional OCR mixed selections or mapped recognized text outside the chosen display area.");
+                var target = Path.Combine(output, cropped ? "searchable-region-rotated.pdf" : "searchable-region.pdf");
+                await document.SaveSearchableScan(target, page, token, lower);
+                var published = ClassicPdf.ReadFile(target);
+                var copy = new ClassicPdf(published);
+                var original = new ClassicPdf(bytes);
+                if (!published.Take(bytes.Length).SequenceEqual(bytes) || copy.Pages.Count != 2 ||
+                    !copy.PageContentBytes(1 - page).SequenceEqual(original.PageContentBytes(1 - page)) ||
+                    MarkedText.ReadUntaggedPage(copy, page) != body)
+                    throw new InvalidDataException("The searchable copy added OCR outside the selected page or text region.");
+            }
+
+            var scan = await SandboxDocument.Open(straight, token);
+            string refused = Path.Combine(output, "searchable-region-refused.pdf");
+            foreach (var invalid in new[] { new TextArea { X = .99f, Width = .2f, Height = .2f },
+                new TextArea { X = .82f, Y = .68f, Width = .12f, Height = .12f } })
+            {
+                try
+                {
+                    await scan.SaveSearchableScan(refused, 0, token, invalid);
+                    throw new InvalidOperationException("Invalid or empty regional OCR was accepted.");
+                }
+                catch (InvalidDataException) { }
+                if (File.Exists(refused)) throw new InvalidDataException("Invalid or empty regional OCR published an output.");
+            }
+            try
+            {
+                await scan.SaveSearchableScan(refused, 0, new CancellationToken(true), head);
+                throw new InvalidOperationException("Cancelled regional OCR was accepted.");
+            }
+            catch (OperationCanceledException) { }
+            if (File.Exists(refused)) throw new InvalidDataException("Cancelled regional OCR published an output.");
+
+            const string content = "BT /F1 23 Tf 45 13910 Td (LARGE PAGE AREA) Tj 550 0 Td (OUTSIDE THE SELECTION) Tj ET\n";
+            var large = Feasibility.BuildClassic(new[] {
+                "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 14000 14000] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+                "<< /Length " + content.Length + " >>\nstream\n" + content + "endstream",
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "null", "null", "null", "null", "null",
+                "<< /Title (Large page selection fixture) >>"
+            });
+            var widePage = await SandboxDocument.Open(large, token);
+            var wideSelection = await widePage.RecognizeText(0, token, new TextArea { X = .002f, Y = .003f, Width = .024f, Height = .011f });
+            if (wideSelection.Length != 1 || wideSelection[0].Text != "LARGE PAGE AREA")
+                throw new InvalidDataException("Rendering a small selection on a large page did not isolate the printed text.");
+            Console.WriteLine("Regional OCR verified isolation, display coordinates, rotated/cropped pages, extracted text and unchanged page pixels.");
         }
 
         private static async Task VerifySearchable(string output, byte[] straight, byte[] rotated, CancellationToken token)
@@ -142,7 +222,7 @@ namespace Pagivault.Windows
             Console.WriteLine("Searchable OCR verified across a full scan and a selected rotated/cropped page with unchanged rasters.");
         }
 
-        private static byte[] Fixture(bool rotated = false, bool mixed = false)
+        private static byte[] Fixture(bool rotated = false, bool mixed = false, bool inline = false)
         {
             const int width = 1000, height = 600;
             byte[] picture;
@@ -160,6 +240,8 @@ namespace Pagivault.Windows
                 picture = stream.ToArray();
             }
             string page = rotated ? "q 0 500 -300 0 312 20 cm /Scan Do Q\n" : "q 500 0 0 300 0 0 cm /Scan Do Q\n";
+            if (inline) page = page.Replace("/Scan Do", "BI /W 1000 /H 600 /CS /RGB /BPC 8 /F /DCT ID " +
+                PdfSyntax.Bytes.GetString(picture) + " EI");
             if (mixed) page += "BT /Native 17 Tf 0 g 48 55 Td (Direct PDF line) Tj ET\n";
             string geometry = rotated ? "/MediaBox [0 0 340 550] /CropBox [12 20 312 520] /Rotate 90" : "/MediaBox [0 0 500 300]";
             string pageObject = "<< /Type /Page /Parent 2 0 R " + geometry +

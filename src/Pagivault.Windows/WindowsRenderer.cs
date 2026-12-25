@@ -58,17 +58,33 @@ namespace Pagivault.Windows
             }
         }
 
-        internal async Task<Bitmap> Render(int index, double zoom)
+        internal Task<Bitmap> RenderOcrRegion(int index, RectangleF region, int dimension, int area)
+        {
+            var page = PageSize(index);
+            double width = page.Width * (double)region.Width, height = page.Height * (double)region.Height;
+            double zoom = Math.Min(4, Math.Min(Math.Sqrt(area / (width * height)), dimension / Math.Max(width, height)));
+            if (width * zoom < 8 || height * zoom < 8)
+                throw new InvalidDataException("Choose a larger area for text recognition.");
+            return Render(index, zoom, region);
+        }
+
+        internal async Task<Bitmap> Render(int index, double zoom, RectangleF? region = null)
         {
             using (var page = pdf.GetPage(checked((uint)index)))
             using (var output = new InMemoryRandomAccessStream())
             {
-                var width = Math.Ceiling(page.Size.Width * zoom);
-                var height = Math.Ceiling(page.Size.Height * zoom);
+                var width = Math.Ceiling(page.Size.Width * (region.HasValue ? (double)region.Value.Width : 1) * zoom);
+                var height = Math.Ceiling(page.Size.Height * (region.HasValue ? (double)region.Value.Height : 1) * zoom);
                 if (double.IsNaN(width) || double.IsNaN(height) || width < 1 || height < 1 ||
                     width > 16000 || height > 16000 || width * height > 16000000)
                     throw new InvalidDataException("Page raster exceeds the render limit. Try a lower zoom.");
                 var options = new PdfPageRenderOptions { DestinationWidth = (uint)width, DestinationHeight = (uint)height };
+                if (region.HasValue)
+                {
+                    var bounds = region.Value;
+                    options.SourceRect = new global::Windows.Foundation.Rect(page.Size.Width * (double)bounds.X, page.Size.Height * (double)bounds.Y,
+                        page.Size.Width * (double)bounds.Width, page.Size.Height * (double)bounds.Height);
+                }
                 await page.RenderToStreamAsync(output, options);
                 output.Seek(0);
                 using (var managed = output.AsStreamForRead())

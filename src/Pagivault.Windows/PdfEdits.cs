@@ -114,6 +114,46 @@ namespace Pagivault.Windows
             Set(source.Trailer.Get("Root"), source.Catalog, "Lang", value);
         }
 
+        internal void AddChapter(int page, string title)
+        {
+            if (page < 0 || page >= source.Pages.Count) throw new InvalidDataException("Choose an existing page for the chapter.");
+            if (string.IsNullOrWhiteSpace(title) || title.Length > 200 || title.Any(char.IsControl))
+                throw new InvalidDataException("Enter a chapter title of up to 200 printable characters.");
+            source.RequireEditable();
+            var draft = Preview();
+            var outline = new PdfChapters(draft);
+            int number = NextNewObjectNumber();
+            if (number > 999997 || outline.Rows.Count >= 2000) throw new InvalidDataException("The PDF chapter limit was reached.");
+            var chapter = ClassicPdf.Reference(number, 0);
+            var rootRef = outline.Root ?? ClassicPdf.Reference(number + 1, 0);
+            string chapterLabel = DocumentAnalysis.ObjectLabel(chapter);
+            string rootLabel = DocumentAnalysis.ObjectLabel(rootRef);
+            string previous = outline.Last == null ? "" : " /Prev " + DocumentAnalysis.ObjectLabel(outline.Last);
+            changes.Add(number, "<< /Title " + PdfString(title) + " /Parent " + rootLabel + previous +
+                " /Dest [" + DocumentAnalysis.ObjectLabel(draft.Pages[page]) + " /Fit] >>");
+            if (outline.Root == null)
+            {
+                changes.Add(rootRef.Number, "<< /Type /Outlines /First " + chapterLabel + " /Last " + chapterLabel + " /Count 1 >>");
+                Patch(draft.Trailer.Get("Root"), draft.Catalog, "Outlines", rootLabel);
+            }
+            else
+            {
+                var root = draft.Resolve(rootRef);
+                if (outline.Last == null) Patch(rootRef, root, "First", chapterLabel);
+                else Patch(outline.Last, draft.Resolve(outline.Last), "Next", chapterLabel);
+                Patch(rootRef, root, "Last", chapterLabel);
+                Patch(rootRef, root, "Count", (outline.Visible + 1).ToString(CultureInfo.InvariantCulture));
+            }
+            outline.Rows.Add(new PdfChapter { Object = chapterLabel, Title = title, Depth = 0, Page = page + 1 });
+            expectations["chapters"] = copy =>
+            {
+                var saved = new PdfChapters(copy);
+                if (saved.Rows.Count != outline.Rows.Count || saved.Visible != outline.Visible + 1 ||
+                    !saved.Rows.Zip(outline.Rows, (a, b) => a.Object == b.Object && a.Title == b.Title && a.Depth == b.Depth && a.Page == b.Page).All(same => same))
+                    throw new InvalidDataException("The chapter outline could not be verified after reopening.");
+            };
+        }
+
         internal void ActualText(PdfTag tag, string value)
         {
             if (!Flatten(source.Tags).Contains(tag) || tag.Children.Count != 0 || tag.Mcid < 0 ||
@@ -284,7 +324,7 @@ namespace Pagivault.Windows
         {
             var location = source.FindMissingParentOwner(tag);
             int mcid = tag.ClaimedMcid.Value;
-            RestoreDirectOwnerSlot(location, mcid, tag.Reference);
+            RestoreDirectOwnerSlot(location, mcid, tag.Reference, location.DirectRootLeaf);
             repairedMcids[tag.Reference.Number] = mcid;
         }
 
@@ -552,21 +592,27 @@ namespace Pagivault.Windows
             };
         }
 
-        private void RestoreDirectOwnerSlot(ClassicPdf.ParentTreeEntry location, int mcid, PdfValue owner)
+        private void RestoreDirectOwnerSlot(ClassicPdf.ParentTreeEntry location, int mcid, PdfValue owner, bool directRoot = false)
         {
-            var leaf = source.Resolve(location.Leaf);
-            var dictionary = PendingDictionary(location.Leaf, leaf);
-            var nums = dictionary.Get("Nums");
+            var reference = directRoot ? source.StructureRootReference : location.Leaf;
+            var container = PendingDictionary(reference, source.Resolve(reference));
+            var dictionary = directRoot ? container.Get("ParentTree") : container;
+            var nums = dictionary == null ? null : dictionary.Get("Nums");
+            if (nums == null || nums.Items == null)
+                throw new InvalidDataException("The expected ParentTree leaf could not be found in the draft.");
             PdfValue owners = null;
             for (int index = 0; index < nums.Items.Count; index += 2)
                 if (nums.Items[index].Integer() == location.Key) { owners = nums.Items[index + 1]; break; }
             if (owners == null || owners.Items == null || mcid >= owners.Items.Count)
                 throw new InvalidDataException("The expected ParentTree owner slot could not be found in the draft.");
             string expected = ReplaceRange(nums, owners, RestoreNullSlot(owners, mcid, owner));
-            changes[location.Leaf.Number] = ReplaceRange(dictionary, nums, expected);
-            expectations[location.Leaf.Number + ":Nums"] = copy =>
+            string updated = ReplaceRange(dictionary, nums, expected);
+            changes[reference.Number] = directRoot ? ReplaceRange(container, dictionary, updated) : updated;
+            expectations[reference.Number + ":Nums"] = copy =>
             {
-                if (RawValue(copy, copy.Resolve(location.Leaf), "Nums") != expected)
+                var reopened = copy.Resolve(reference);
+                if (directRoot) reopened = reopened.Get("ParentTree");
+                if (reopened == null || RawValue(copy, reopened, "Nums") != expected)
                     throw new InvalidDataException("The restored owner or an unrelated ParentTree entry changed during reopening.");
             };
         }
@@ -692,15 +738,19 @@ namespace Pagivault.Windows
         private void Set(PdfValue reference, PdfValue dictionary, string key, string value)
         {
             if (value.Length > 4096 || value.Contains("\0")) throw new InvalidDataException("Text is invalid or too long.");
-            var encoded = new UnicodeEncoding(true, true, true).GetBytes(value);
-            var hex = "<FEFF" + BitConverter.ToString(encoded).Replace("-", "") + ">";
-            Patch(reference, dictionary, key, hex);
+            Patch(reference, dictionary, key, PdfString(value));
             expectations[reference.Number + ":" + key] = copy =>
             {
                 var saved = copy.Resolve(reference).Get(key);
                 if (saved == null || saved.Kind != "string" || saved.Text != value)
                     throw new InvalidDataException("The edited /" + key + " did not survive reopening.");
             };
+        }
+
+        private static string PdfString(string value)
+        {
+            var encoded = new UnicodeEncoding(true, true, true).GetBytes(value);
+            return "<FEFF" + BitConverter.ToString(encoded).Replace("-", "") + ">";
         }
 
         internal void Move(PdfTag tag, int step)

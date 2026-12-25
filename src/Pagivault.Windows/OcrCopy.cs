@@ -13,11 +13,12 @@ namespace Pagivault.Windows
     {
         internal const int SearchablePageLimit = 12;
 
-        internal static async Task<byte[]> Searchable(ClassicPdf document, WindowsRenderer source, int page)
+        internal static async Task<byte[]> Searchable(ClassicPdf document, WindowsRenderer source, int page, TextArea region)
         {
             if (source.PasswordProtected || source.PageCount != document.Pages.Count || document.StructureRootReference != null)
                 throw new InvalidDataException("Searchable OCR requires an unencrypted, untagged scan with matching page counts.");
             if (page < -1 || page >= document.Pages.Count) throw new InvalidDataException("Choose an existing page for searchable OCR.");
+            if (region != null && page < 0) throw new InvalidDataException("Choose a single page for searchable OCR of a region.");
             if (page < 0 && document.Pages.Count > SearchablePageLimit)
                 throw new InvalidDataException("Whole-document searchable OCR accepts up to 12 pages. Choose an individual page.");
             document.RequireEditable();
@@ -35,12 +36,13 @@ namespace Pagivault.Windows
             int next = document.NextObjectNumber();
             for (int i = 0; i < pages.Length; i++)
             {
-                var lines = await ScannedText.Recognize(source, pages[i], searchable: true);
+                var lines = await ScannedText.Recognize(source, pages[i], searchable: true, region: region);
                 if (lines.Length == 0) continue;
                 verify.Add(scans[i].WriteSearchable(changes, ref next, lines));
                 editedPages.Add(pages[i]);
             }
-            if (editedPages.Count == 0) throw new InvalidDataException("Windows OCR found no English text in the selected scan pages.");
+            if (editedPages.Count == 0) throw new InvalidDataException(region == null ?
+                "Windows OCR found no English text in the selected scan pages." : "Windows OCR found no English text in the selected area.");
             var candidate = document.Incremental(changes);
             if (candidate.Length > ClassicPdf.InputLimit)
                 throw new InvalidDataException("The searchable PDF exceeds the 64 MiB PDF limit.");

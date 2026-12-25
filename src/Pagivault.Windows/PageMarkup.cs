@@ -191,6 +191,11 @@ namespace Pagivault.Windows
                     case "cm":
                         if (operands.Count != 6 || operands.Any(value => value.Kind != "number")) throw UnsupportedScan();
                         break;
+                    case "BI":
+                        if (operands.Count != 0) throw UnsupportedScan();
+                        syntax.ReadInlineImage(source, resources);
+                        hasImage = true;
+                        break;
                     case "Do":
                         if (operands.Count != 1 || operands[0].Kind != "name") throw UnsupportedScan();
                         var image = source.Dereference(xobjects.Get(operands[0].Text));
@@ -358,7 +363,7 @@ namespace Pagivault.Windows
             if (seen.Any(value => !value)) throw new InvalidDataException("A requested visual edit produced no visible change.");
         }
 
-        private static void CheckGraphicsState(PdfSyntax syntax)
+        private void CheckGraphicsState(PdfSyntax syntax)
         {
             if (syntax == null) throw new InvalidDataException("The original page content is outside the markup parser's bounds.");
             int stack = 0, marks = 0;
@@ -375,7 +380,11 @@ namespace Pagivault.Windows
                     case "EMC": marks--; break;
                     case "BT": if (text) throw UnsupportedGraphics(); text = true; break;
                     case "ET": if (!text) throw UnsupportedGraphics(); text = false; break;
-                    case "BI": throw UnsupportedGraphics();
+                    case "BI":
+                        if (text) throw UnsupportedGraphics();
+                        syntax.ReadInlineImage(source, resources);
+                        break;
+                    case "ID": case "EI": throw UnsupportedGraphics();
                 }
                 if (stack < 0 || stack > 48 || marks < 0 || marks > 48) throw UnsupportedGraphics();
             }
@@ -384,7 +393,7 @@ namespace Pagivault.Windows
 
         private static InvalidDataException UnsupportedGraphics()
         {
-            return new InvalidDataException("The page uses inline images or unbalanced graphics operators. Markup was refused.");
+            return new InvalidDataException("The page uses invalid or unbalanced graphics operators. Markup was refused.");
         }
 
         private static PdfValue EmptyDictionary()

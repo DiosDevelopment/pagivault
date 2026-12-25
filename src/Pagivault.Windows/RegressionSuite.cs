@@ -34,6 +34,8 @@ namespace Pagivault.Windows
             await TestUntaggedPageText(output);
             await TestStandardFontText(output);
             await TestAutoTags(output);
+            await TestInlineImages(output);
+            await TestPublicationTools(output);
             await TestViewingFallback(output);
             Console.WriteLine("Standalone checks passed: classic and compressed PDF workflows, page markup, five export formats, reporting, local classification, and EOF repair.");
         }
@@ -216,6 +218,108 @@ namespace Pagivault.Windows
                 proposal.ArtifactSuggestions.Length == 0, "Artifact suggestions did not distinguish repeated margin text from body content.");
         }
 
+        private static async Task TestInlineImages(string output)
+        {
+            const string raw = "BI /W 6 /H 1 /BPC 8 /CS /G ID  EI q  EI";
+            const string hex = "BI /Width 3 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /ASCIIHexDecode ID 0080FF> EI";
+            const string ascii85 = "BI /W 4 /H 1 /BPC 8 /CS /G /F [/A85] ID z~> EI";
+            string flate = "BI /W 4 /H 1 /BPC 8 /CS /G /F /Fl ID " +
+                PdfSyntax.Bytes.GetString(Zlib(new byte[] { 0, 80, 160, 255 })) + " EI";
+            string run = "BI /W 4 /H 1 /BPC 8 /CS /G /F /RL ID \u00fd\u0080\u0080 EI";
+            string jpeg, framedJpeg;
+            using (var tile = new Bitmap(4, 2))
+            using (var raster = new MemoryStream())
+            {
+                tile.SetPixel(2, 0, Color.Crimson);
+                tile.Save(raster, ImageFormat.Jpeg);
+                var data = raster.ToArray();
+                // A JPEG application segment can contain both false EOI and PDF delimiters.
+                string framed = PdfSyntax.Bytes.GetString(data, 0, 2) + "\u00ff\u00ef\0\u0008\u00ff\u00d9 EI " +
+                    PdfSyntax.Bytes.GetString(data, 2, data.Length - 2);
+                const string definition = "BI /W 4 /H 2 /BPC 8 /CS /RGB /F /DCT ID ";
+                jpeg = definition + PdfSyntax.Bytes.GetString(data) + " EI";
+                framedJpeg = definition + framed + " EI";
+            }
+            string[] images = { raw, hex, ascii85, flate, run, jpeg };
+            string content = "BT /F1 12 Tf 30 375 Td (Before inline images) Tj ET\n" +
+                string.Join("\n", images.Select((image, i) => "q 60 0 0 24 30 " + (325 - i * 46) + " cm " + image + " Q")) +
+                "\n/Artifact BMC q 30 0 0 12 160 60 cm " + hex + " Q EMC\n" +
+                "BT /F1 12 Tf 30 42 Td (After inline images) Tj ET\n";
+            var source = AutoTagFixture(content, "");
+            var original = new ClassicPdf(source);
+            bool complete;
+            var audit = MarkedContentAudit.ReadTagCoverage(original, 0, out complete);
+            Require(complete && audit.UncoveredPaint == 8 && audit.PaintOffsets.Count == 8,
+                "The inline image scanner confused image bytes with operators or included artifact paint.");
+            var framedSource = new ClassicPdf(AutoTagFixture("q 60 0 0 24 30 100 cm " + framedJpeg + " Q\n" +
+                "BT /F1 12 Tf 30 42 Td (Text after JPEG application data) Tj ET\n", ""));
+            var framedAudit = MarkedContentAudit.ReadTagCoverage(framedSource, 0, out complete);
+            Require(complete && framedAudit.UncoveredPaint == 2 &&
+                MarkedText.ReadUntaggedPage(framedSource, 0) == "Text after JPEG application data",
+                "A fake JPEG end marker or inline delimiter interrupted page inspection.");
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(source, token);
+            var preview = await document.PreviewAutoTags(token);
+            Require(preview.CanApply && preview.Pages[0].Blocks.Count(block => block.Role == "Figure") == images.Length &&
+                preview.Pages[0].Blocks.Last().Text == "After inline images", "The inline image proposal omitted mixed page content.");
+            var inputPath = Path.Combine(output, "inline-images-source.pdf");
+            var outputPath = Path.Combine(output, "inline-images-tagged.pdf");
+            File.WriteAllBytes(inputPath, source);
+            await document.SaveAutoTags(outputPath, preview.Approval, token);
+            var candidate = ClassicPdf.ReadFile(outputPath);
+            var saved = new ClassicPdf(candidate);
+            var owners = saved.InspectParentTree(0).Associations;
+            var text = MarkedText.ReadForExport(saved, 0);
+            Require(candidate.Take(source.Length).SequenceEqual(source) && owners.Length == 8 && owners.All(owner => owner.Status == "matched") &&
+                text.Values.OrderBy(line => line).SequenceEqual(new[] { "After inline images", "Before inline images" }) &&
+                images.All(image => PdfSyntax.Bytes.GetString(saved.PageContentBytes(0)).Contains(image)),
+                "Tagging did not preserve the inline bytes, exact ownership and surrounding text.");
+
+            var figure = PdfEdits.Flatten(saved.Tags).First(tag => tag.Role == "Figure");
+            var rootReference = saved.StructureRootReference;
+            var root = saved.Resolve(rootReference);
+            var tree = root.Get("ParentTree");
+            var nums = tree.Get("Nums");
+            var entry = nums.Items[1].Items[figure.Mcid];
+            string missingSlot = PdfSyntax.Bytes.GetString(nums.Buffer, nums.Start, entry.Start - nums.Start) + "null" +
+                PdfSyntax.Bytes.GetString(nums.Buffer, entry.End, nums.End - entry.End);
+            var missingOwnerSource = saved.Incremental(new Dictionary<int, string> { { rootReference.Number,
+                saved.Replace(root, "ParentTree", saved.Replace(tree, "Nums", missingSlot)) } });
+            var repair = await SandboxDocument.Open(missingOwnerSource, token);
+            await repair.Apply(new WorkerEdit { Kind = "repair-parent-owner", Number = figure.Reference.Number }, token);
+            var repairedPath = Path.Combine(output, "inline-images-owner-repaired.pdf");
+            await repair.Save(repairedPath, token);
+            var repaired = new ClassicPdf(ClassicPdf.ReadFile(repairedPath));
+            Require(repaired.InspectParentTree(0).Associations.All(owner => owner.Status == "matched") &&
+                repaired.PageContentBytes(0).SequenceEqual(saved.PageContentBytes(0)), "Direct ParentTree repair changed inline page content.");
+
+            var originalFrame = await document.Display(0, 1, 0, token);
+            int editable;
+            using (originalFrame.Image)
+                editable = originalFrame.TextAreas.Single(area => area.Text == "After inline images").Id;
+            var draft = await document.Apply(new WorkerEdit { Kind = "replace-text", Page = 0, Number = editable,
+                Value = "Edited last line" }, token, 0);
+            draft.Image.Dispose();
+            var edited = Path.Combine(output, "inline-images-edited.pdf");
+            await document.Save(edited, token);
+            var recovered = new ClassicPdf(ClassicPdf.ReadFile(edited));
+            Require((MarkedText.ReadUntaggedPage(recovered, 0) ?? "").Contains("Edited last line") &&
+                images.All(image => PdfSyntax.Bytes.GetString(recovered.PageContentBytes(0)).Contains(image)) &&
+                ClassicPdf.ReadFile(inputPath).SequenceEqual(source), "The inline images prevented native text editing or were modified during Save As.");
+
+            byte[] brokenFlate = Zlib(new byte[] { 0, 80, 160, 255 });
+            brokenFlate[brokenFlate.Length - 1] ^= 1;
+            foreach (string damaged in new[] { raw.Replace("/W 6", "/W 60"), hex.Replace(" /Height", " /W 3 /Height"),
+                "BI /W 4 /H 1 /BPC 8 /CS /G /F /Fl ID " + PdfSyntax.Bytes.GetString(brokenFlate) + " EI",
+                "BI /W 1 /H 1 /BPC 8 /CS /G /F /LZW ID x EI" })
+            {
+                var invalid = AutoTagFixture(damaged + "\nBT /F1 12 Tf 30 42 Td (Trailing text) Tj ET\n", "");
+                var bad = new ClassicPdf(invalid);
+                MarkedContentAudit.ReadTagCoverage(bad, 0, out complete);
+                Require(!complete && !new AutoTag(bad).Report.CanApply, "An unresolved inline image received an approval token.");
+            }
+        }
+
         private static byte[] AutoTagFixture(string first, string second, bool rtl = false, string shared = "% shared blank stream\n")
         {
             return Feasibility.BuildClassic(new[] {
@@ -231,6 +335,123 @@ namespace Pagivault.Windows
                     "/Filter /ASCIIHexDecode /Length 7 >>\nstream\n2563A0>\nendstream",
                 "<< /Title (Auto-tag regression) >>"
             });
+        }
+
+        private static async Task TestPublicationTools(string output)
+        {
+            var token = CancellationToken.None;
+            var tiff = ResolutionTiff();
+            File.WriteAllBytes(Path.Combine(output, "resolution-two-pages.tiff"), tiff);
+            var image = await WorkerWire.Request<ImageResolutionReport>("image-info", null, tiff, null, token);
+            Require(image.Format == "TIFF" && image.Frames.Length == 2 && image.Frames[0].DpiX == 300 &&
+                image.Frames[0].DpiY == 150 && image.Frames[1].DpiX == 254 && image.Frames[1].DpiY == 127,
+                "TIFF resolution did not preserve per-frame values and centimetre conversion.");
+            tiff[8 + 2 + 11 * 12 + 8] = 1;
+            var unspecified = ImageResolution.Inspect(tiff).Frames[0];
+            Require(!unspecified.DpiX.HasValue && !unspecified.DpiY.HasValue, "Unitless image metadata acquired a fallback DPI.");
+            tiff[8 + 2 + 12 * 12] = 8;
+            try { ImageResolution.Inspect(tiff); throw new InvalidOperationException("Cyclic TIFF metadata was accepted."); }
+            catch (InvalidDataException) { }
+            using (var bitmap = new Bitmap(12, 9))
+            using (var stream = new MemoryStream())
+            {
+                foreach (var format in new[] { ImageFormat.Png, ImageFormat.Jpeg, ImageFormat.Bmp, ImageFormat.Gif })
+                {
+                    stream.SetLength(0);
+                    bitmap.Save(stream, format);
+                    var bytes = stream.ToArray();
+                    if (format == ImageFormat.Jpeg)
+                    {
+                        Require(PdfSyntax.Bytes.GetString(bytes, 6, 5) == "JFIF\0", "JPEG fixture lacks JFIF metadata.");
+                        bytes[13] = 1; bytes[14] = 1; bytes[15] = 44; bytes[16] = 0; bytes[17] = 150;
+                    }
+                    if (format == ImageFormat.Bmp)
+                    {
+                        Buffer.BlockCopy(BitConverter.GetBytes(10000), 0, bytes, 38, 4);
+                        Buffer.BlockCopy(BitConverter.GetBytes(5000), 0, bytes, 42, 4);
+                    }
+                    var frame = ImageResolution.Inspect(bytes).Frames.Single();
+                    Require(frame.Width == 12 && frame.Height == 9 &&
+                        (format != ImageFormat.Jpeg || frame.DpiX == 300 && frame.DpiY == 150) &&
+                        (format != ImageFormat.Bmp || frame.DpiX == 254 && frame.DpiY == 127) &&
+                        (format != ImageFormat.Gif || !frame.DpiX.HasValue && !frame.DpiY.HasValue),
+                        "Image inspection reported incorrect resolution or dimensions for " + format + ".");
+                }
+            }
+
+            string pixels = PdfSyntax.Bytes.GetString(Zlib(new byte[60000]));
+            const string operators = "q 0 72 -36 0 85 70 cm /Im Do Q\nq 2 0 0 3 0 0 cm /Form Do Q\n" +
+                "q 18 0 0 9 12 14 cm BI /W 2 /H 1 /CS /G /BPC 8 ID AB EI Q\n";
+            const string form = "q 36 0 0 36 0 0 cm /Im Do Q\n";
+            var source = Feasibility.BuildClassic(new[] {
+                "<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>",
+                "<< /Type /Pages /Count 1 /Kids [3 0 R] /Resources << /XObject << /Im 5 0 R /Form 6 0 R >> >> >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 720] /UserUnit 2 /Contents 4 0 R >>", TestStream(operators),
+                "<< /Type /XObject /Subtype /Image /Width 300 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length " +
+                    pixels.Length + " >>\nstream\n" + pixels + "\nendstream",
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 36 36] /Matrix [.5 0 0 2 0 0] /Resources << /XObject << /Im 5 0 R >> >> /Length " +
+                    form.Length + " >>\nstream\n" + form + "endstream",
+                "<< /Type /Outlines /First 8 0 R /Last 10 0 R /Count 2 >>",
+                "<< /Title (External chapter) /Parent 7 0 R /Next 10 0 R /First 9 0 R /Last 9 0 R /Count -1 /A << /S /URI /URI (https://example.invalid/) >> >>",
+                "<< /Title (Nested chapter) /Parent 8 0 R /Dest [3 0 R /Fit] >>",
+                "<< /Title (Last old chapter) /Parent 7 0 R /Prev 8 0 R /Dest [3 0 R /Fit] >>", "<< /Title (Publication tools) >>"
+            });
+            var input = Path.Combine(output, "publication-tools-source.pdf");
+            File.WriteAllBytes(input, source);
+            var dpi = await WorkerWire.Request<PdfImageDpiReport>("pdf-image-dpi", new WorkerRequest { Page = 0 }, source, null, token);
+            Require(dpi.Complete && dpi.Images.Count == 3 && dpi.Images[0].DpiX == 150 && dpi.Images[0].DpiY == 200 &&
+                dpi.Images[1].DpiX == 300 && Math.Abs(dpi.Images[1].DpiY - 200d / 6) < .0001 &&
+                dpi.Images[2].DpiX == 4 && dpi.Images[2].DpiY == 4,
+                "PDF DPI did not account for independent placements, Form transforms, inline images and UserUnit.");
+            var document = await SandboxDocument.Open(source, token);
+            await document.Apply(new WorkerEdit { Kind = "add-chapter", Page = 0, Value = "Chapter \u03b2" }, token);
+            var draft = WorkerWire.Deserialize<PdfChapter[]>(await document.Text("chapters", token));
+            Require(draft.Length == 4 && draft[0].Page == null && draft[1].Depth == 1 && draft[1].Page == 1 &&
+                draft[3].Title == "Chapter \u03b2" && draft[3].Depth == 0 && draft[3].Page == 1, "Chapter append damaged hierarchy or destination.");
+            await document.ChangeHistory(false, token);
+            Require(WorkerWire.Deserialize<PdfChapter[]>(await document.Text("chapters", token)).Length == 3, "Undo did not remove the added chapter.");
+            await document.ChangeHistory(true, token);
+            var target = Path.Combine(output, "publication-tools-chapter.pdf");
+            await document.Save(target, token);
+            var saved = new ClassicPdf(ClassicPdf.ReadFile(target));
+            Require(saved.Source.Take(source.Length).SequenceEqual(source) && new PdfChapters(saved).Visible == 3 &&
+                new PdfChapters(saved).Rows.Last().Title == "Chapter \u03b2", "Verified chapter copy changed the source or visible outline.");
+
+            var blankOutline = await SandboxDocument.Open(AutoTagFixture("", ""), token);
+            await blankOutline.Apply(new WorkerEdit { Kind = "add-chapter", Page = 1, Value = "First chapter" }, token);
+            await blankOutline.Apply(new WorkerEdit { Kind = "add-chapter", Page = 2, Value = "Next chapter" }, token);
+            var newOutline = Path.Combine(output, "new-chapter-outline.pdf");
+            await blankOutline.Save(newOutline, token);
+            Require(new PdfChapters(new ClassicPdf(ClassicPdf.ReadFile(newOutline))).Rows.Select(chapter => chapter.Page)
+                .SequenceEqual(new int?[] { 2, 3 }), "The new outline did not preserve page targets for consecutive chapters.");
+        }
+
+        private static byte[] ResolutionTiff()
+        {
+            const int stride = 168;
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream))
+            {
+                writer.Write(new byte[] { 73, 73, 42, 0 }); writer.Write(8);
+                for (int frame = 0; frame < 2; frame++)
+                {
+                    int start = 8 + stride * frame, rational = start + 150;
+                    writer.Write((ushort)12);
+                    int[,] entries = { { 256, 4, 1 }, { 257, 4, 1 }, { 258, 3, 8 }, { 259, 3, 1 }, { 262, 3, 1 },
+                        { 273, 4, rational + 16 }, { 277, 3, 1 }, { 278, 4, 1 }, { 279, 4, 1 }, { 282, 5, rational },
+                        { 283, 5, rational + 8 }, { 296, 3, frame + 2 } };
+                    for (int i = 0; i < entries.GetLength(0); i++)
+                    {
+                        writer.Write((ushort)entries[i, 0]); writer.Write((ushort)entries[i, 1]);
+                        writer.Write(1); writer.Write(entries[i, 2]);
+                    }
+                    writer.Write(frame == 0 ? start + stride : 0);
+                    writer.Write(frame == 0 ? 300 : 100); writer.Write(1);
+                    writer.Write(frame == 0 ? 150 : 50); writer.Write(1);
+                    writer.Write((ushort)0);
+                }
+                return stream.ToArray();
+            }
         }
 
         private static string TestStream(string body)
@@ -1136,6 +1357,14 @@ namespace Pagivault.Windows
 
         private static void WriteStream(Stream output, int id, string entries, byte[] bytes)
         {
+            var payload = Zlib(bytes);
+            Write(output, string.Format(CultureInfo.InvariantCulture, "{0} 0 obj\n<< /Length {1} /Filter /FlateDecode {2} >>\nstream\n", id, payload.Length, entries));
+            output.Write(payload, 0, payload.Length);
+            Write(output, "\nendstream\nendobj\n");
+        }
+
+        private static byte[] Zlib(byte[] bytes)
+        {
             using (var payload = new MemoryStream())
             {
                 payload.WriteByte(0x78);
@@ -1144,9 +1373,7 @@ namespace Pagivault.Windows
                 uint a = 1, b = 0;
                 foreach (byte item in bytes) { a = (a + item) % 65521; b = (b + a) % 65521; }
                 foreach (byte item in new[] { (byte)(b >> 8), (byte)b, (byte)(a >> 8), (byte)a }) payload.WriteByte(item);
-                Write(output, string.Format(CultureInfo.InvariantCulture, "{0} 0 obj\n<< /Length {1} /Filter /FlateDecode {2} >>\nstream\n", id, payload.Length, entries));
-                payload.WriteTo(output);
-                Write(output, "\nendstream\nendobj\n");
+                return payload.ToArray();
             }
         }
 

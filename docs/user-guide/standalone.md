@@ -53,7 +53,7 @@ Open a page and choose **Tools → Inspect page ParentTree**. The report shows t
 
 The report compares claims from supported logical tags with the page owner array. Stream-local Form XObject mappings, annotation mappings, and verification that every claim is present in the page content stream require separate checks.
 
-To restore a missing mapping, select the affected tag and choose **Edit → Restore missing ParentTree owner**. Pagivault can fill an existing null slot in a direct owner array when exactly one tag claims the MCID, exactly one supported marked-content sequence uses it on the page, and the key belongs exclusively to that page. This operation supports direct marked-content property dictionaries. It rejects existing owners, shared keys, inline images, XObject paint operators, and ambiguous content. The repair is undoable and goes through **Save verified copy**.
+To restore a missing mapping, select the affected tag and choose **Edit → Restore missing ParentTree owner**. Pagivault can fill an existing null slot in a direct owner array when exactly one tag claims the MCID, exactly one supported marked-content sequence uses it on the page, and the key belongs exclusively to that page. It supports direct property dictionaries and owner arrays in an indirect number-tree leaf or in the direct root ParentTree produced by automatic tagging. Existing owners, shared keys, XObject paint operators, and ambiguous content prevent repair. The repair is undoable and goes through **Save verified copy**.
 
 ### Group or move an existing structure tag
 
@@ -66,7 +66,7 @@ To restore a missing mapping, select the affected tag and choose **Edit → Rest
 
 Choose **Tools → Inspect page marked content** to find invalid or repeated marked-content IDs (MCIDs) and paint operators outside recognized marked content or artifacts. The report identifies the page or Form XObject by object number and generation, with decoded byte offsets where available. Page content streams in a `/Contents` array share one scope. Each invoked Form XObject has its own scope, and painting the same form twice does not repeat its MCID definitions. [ISO 32000-1:2008, sections 14.6 and 14.7.4](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=561)
 
-Review the findings with **Tools → Inspect page ParentTree**. The marked-content check inspects page operators and reachable ordinary Form XObjects. Inline images, unresolved resources, cyclic calls and inspection limits can leave a scope incomplete. Annotation appearances, patterns and glyph streams are outside this check. Unmarked paint findings identify operators to review. A complete inspection within this scope does not establish accessibility conformance or verify that every MCID has a valid structure owner. The CLI returns `0` for a complete check with no findings, `1` for findings or incomplete coverage, and `2` for an input or command error.
+Review the findings with **Tools → Inspect page ParentTree**. The marked-content check inspects page operators, supported inline images, and reachable ordinary Form XObjects. Malformed or unsupported inline images, unresolved resources, cyclic calls, and inspection limits can leave a scope incomplete. Annotation appearances, patterns, and glyph streams are outside this check. Unmarked paint findings identify operators to review. A complete inspection within this scope does not establish accessibility conformance or verify that every MCID has a valid structure owner. The CLI returns `0` for a complete check with no findings, `1` for findings or incomplete coverage, and `2` for an input or command error.
 
 ### Inspect Form ParentTree ownership
 
@@ -141,7 +141,7 @@ Choose **Tools → Find orphaned structure tags** to audit active indirect objec
 
 Open an untagged PDF and choose **Tools → Preview automatic tags**. Read the proposed structure in page order, including any notes on column order, table headers, figures and repeated margin text. Choose **Approve and Save As** to create a separate verified PDF. Open the copy to inspect and refine the generated tags through the structure tools.
 
-The proposal can use native text lines and direct image objects to suggest headings, paragraphs, lists, tables and figures. It recognizes aligned rows as possible tables and proposes their cells as data cells for you to review. Figure descriptions and text printed inside images require separate review. Repeated margin text is flagged as a possible artifact while retaining it in the proposed reading order. Review the reading order and roles against the document's purpose and verify accessibility before distribution.
+The proposal can use native text lines, direct image objects, and supported inline images to suggest headings, paragraphs, lists, tables, and figures. It recognizes aligned rows as possible tables and proposes their cells as data cells for you to review. Figure descriptions and text printed inside images require separate review. Repeated margin text is flagged as a possible artifact while retaining it in the proposed reading order. Review the reading order and roles against the document's purpose and verify accessibility before distribution.
 
 This workflow accepts supported untagged PDF 1.4–1.7 documents, up to 200 pages. Native text requires a supported font encoding and reliable glyph widths. Existing structure, annotations, form fields, protected files and page content with unresolved coverage can make a proposal unavailable. Every published copy must reopen with the proposed tags, matched page ownership, recoverable text and matching verification rasters.
 
@@ -161,9 +161,19 @@ OCR uses the Windows English recognition component locally. Recognition depends 
 
 For a PDF that opens in **Viewing only**, choose **Make OCR copy…** to save a separate image-only PDF, then edit recognized lines in that copy. Rebuilding preserves the rendered page dimensions, with page images in place of the original tags, text layer, links, and forms. The copy supports up to 100 pages and must fit the 64 MiB PDF limit.
 
+### Check image DPI and add chapters
+
+Choose **Tools → Inspect image DPI** and open a TIFF, JPEG, PNG, BMP, or GIF. Pagivault shows the pixel dimensions and stored horizontal and vertical DPI. TIFF results are listed per frame. If the file provides no physical resolution, the inspector shows it as unspecified. For an open PDF, choose **Tools → Inspect PDF page image DPI**. Pagivault calculates each supported image placement’s effective DPI using its pixel dimensions and size on the page. One image drawn at multiple sizes can have several effective resolutions.
+
+To create a chapter bookmark, go to its starting page and choose **Edit → Add chapter bookmark**. Enter a title, then use **File → Save verified copy** to save your changes. **View → PDF chapters** lists the outline, including nested bookmarks, and opens destinations within the document. New chapter bookmarks are added at the top level, after any existing outline entries.
+
 ### Save a searchable scan
 
-Choose **File → Save searchable scan** for a document of up to 12 pages, or **File → Save scan with searchable current page** to add text to one page in a copy of the entire PDF. Open the saved copy and use Find or export its text. Pagivault uses local Windows English OCR and adds invisible lines over the recognized text. It keeps the original image streams and checks page pixels and text extraction before publishing the copy.
+Choose **File → Save searchable scan** for a document of up to 12 pages, or **File → Save scan with searchable current page** to add text to one page in a copy of the entire PDF. Supported image-only pages can use image objects or inline images, including JPEGs. Open the saved copy and use Find or export its text. Pagivault uses local Windows English OCR and adds invisible lines over the recognized text. It keeps the original image streams and checks page pixels and text extraction before publishing the copy.
+
+Choose **Tools → Recognize text in an area** and drag a rectangle to read printed English within that part of a page. The text appears in the Inspector. Choose **File → Save a searchable scan region** and draw a rectangle to add a searchable text layer for that region alone. The original image-only page and the other pages stay in the new PDF. Draw around complete letters and words for best results. If you have an open draft, save and reopen it before selecting a region.
+
+For CLI region commands, enter `X Y W H` as percentages of the displayed page from its top-left corner, using the PDF’s own rotation and crop. `ocr-text` returns JSON with page-relative positions by default. Pass `--output` with a new `.txt` filename for UTF-8 text.
 
 This workflow supports untagged scans whose selected pages draw images directly. Pages with existing text, annotations, or unsupported drawing operations are rejected to avoid duplicate text or ambiguous placement. Signed and encrypted documents are unsupported. Save and reopen any pending edits before using this command. Review the recognized text before relying on it for search or extraction. The workflow does not create accessibility tags or certify PDF/A conformance.
 
@@ -171,7 +181,7 @@ This workflow supports untagged scans whose selected pages draw images directly.
 
 Choose **Edit → Add visual text note**, then click where the note should start. Enter one line of up to 120 printable ASCII characters. To outline an area, choose **Edit → Draw a box on page** and drag inside the PDF page. Escape cancels placement. Both edits appear immediately in the draft and work with **Undo**, **Redo**, and **Save verified copy**. The saved PDF retains its original revision, and the new content is marked as a visual artifact. Use the structure tools for accessibility edits. Use this workflow to add marks and notes to the page.
 
-Markup requires a supported unencrypted page with standard PDF units. Right-angle PDF rotation and crop boxes are supported. Inline images, unbalanced page operators, forms and suspected signatures can block direct markup. A note must fit on the page. Incremental markup keeps the original PDF content.
+Markup requires a supported unencrypted page with standard PDF units. Right-angle PDF rotation and crop boxes are supported. Unbalanced page operators, forms, suspected signatures, and inline images with unresolved boundaries can block direct markup. A note must fit on the page. Incremental markup keeps the original PDF content.
 
 ### Export a page or editable text
 
@@ -248,6 +258,13 @@ $proposal | ConvertTo-Json -Depth 12
 .\Pagivault-Cli.exe replace-ocr-text scanned.pdf revised-scan.pdf 1 1 "Revised line"
 .\Pagivault-Cli.exe searchable-ocr scanned.pdf searchable-scan.pdf
 .\Pagivault-Cli.exe searchable-ocr scanned.pdf searchable-page-2.pdf --page 2
+.\Pagivault-Cli.exe ocr-text scanned.pdf 2 --region 6 16 69 17
+.\Pagivault-Cli.exe ocr-text scanned.pdf 2 --region 6 16 69 17 --output selected-text.txt
+.\Pagivault-Cli.exe searchable-ocr scanned.pdf searchable-region.pdf --page 2 --region 6 16 69 17
+.\Pagivault-Cli.exe image-info scan.tiff
+.\Pagivault-Cli.exe pdf-image-dpi document.pdf 1
+.\Pagivault-Cli.exe chapters document.pdf
+.\Pagivault-Cli.exe add-chapter document.pdf with-chapters.pdf 3 "Chapter 1"
 .\Pagivault-Cli.exe make-ocr-copy original.pdf image-copy.pdf
 .\Pagivault-Cli.exe mark document.pdf reviewed.pdf --page 1 --note 12 20 "Reviewed"
 .\Pagivault-Cli.exe mark document.pdf outlined.pdf --page 1 --box 10 15 35 20

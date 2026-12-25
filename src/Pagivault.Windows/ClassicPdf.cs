@@ -60,6 +60,7 @@ namespace Pagivault.Windows
         {
             internal PdfValue Owners, Leaf;
             internal int Key, OwnersIndex;
+            internal bool DirectRootLeaf;
         }
 
         internal static byte[] ReadFile(string path, FileShare share = FileShare.Read)
@@ -642,8 +643,11 @@ namespace Pagivault.Windows
                         int key = nums.Items[i].Integer();
                         if (key < 0 || parentEntries.ContainsKey(key) || parentEntries.Count >= 30000)
                             throw new InvalidDataException("Invalid or repeated PDF ParentTree keys.");
+                        bool directNumbers = node.Get("Nums").Items != null;
                         parentEntries.Add(key, new ParentTreeEntry { Key = key, Owners = nums.Items[i + 1], OwnersIndex = i + 1,
-                            Leaf = item.Kind == "reference" && node.Get("Nums").Items != null ? item : null });
+                            Leaf = item.Kind == "reference" && directNumbers ? item : null,
+                            DirectRootLeaf = ReferenceEquals(item, root) && item.Entries != null && directNumbers &&
+                                StructureRootReference.Kind == "reference" });
                     }
                 }
                 else if (kids != null && nums == null && kids.Items != null && kids.Items.Count + nodes.Count <= 10000)
@@ -661,9 +665,9 @@ namespace Pagivault.Windows
             if (report.KeyStatus != "owner-array" || association == null || association.Status != "missing-owner")
                 throw new InvalidDataException("Only a single claimed MCID with a missing owner in an existing page array can be repaired.");
             var entry = parentEntries[report.ParentKey.Value];
-            if (entry.Leaf == null || entry.Owners.Items == null || association.Mcid >= entry.Owners.Items.Count ||
+            if ((entry.Leaf == null && !entry.DirectRootLeaf) || entry.Owners.Items == null || association.Mcid >= entry.Owners.Items.Count ||
                 entry.Owners.Items[association.Mcid].Kind != "null")
-                throw new InvalidDataException("Repair requires an explicit null slot in a direct owner array on an indirect number-tree leaf.");
+                throw new InvalidDataException("Repair requires an explicit null slot in a supported direct owner array.");
             RequireUnsharedParentKey(Pages[tag.Page], report.ParentKey.Value);
             MarkedContentAudit.RequireUniqueSequence(this, tag.Page, association.Mcid);
             return entry;
@@ -727,6 +731,17 @@ namespace Pagivault.Windows
             var entry = Entry(reference);
             if (entry.StreamOffset < 0) throw new InvalidDataException("Expected a PDF stream.");
             return PdfStreams.Decode(Source, entry.StreamOffset, entry.StreamLength, entry.Value, maximum);
+        }
+
+        internal PdfValue InheritedPageResources(int index)
+        {
+            var node = Resolve(Pages[index]);
+            for (int depth = 0; node != null && depth < 48; depth++, node = Dereference(node.Get("Parent")))
+            {
+                var resources = Dereference(node.Get("Resources"));
+                if (resources != null) return resources;
+            }
+            return null;
         }
 
         internal byte[] PageContentBytes(int index)

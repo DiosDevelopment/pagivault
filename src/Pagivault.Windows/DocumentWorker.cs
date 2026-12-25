@@ -128,6 +128,7 @@ namespace Pagivault.Windows
                 return Utf8.GetBytes(denied ? "AppContainer: ambient file denied" : "AppContainer: ambient file accessible");
             }
             var request = WorkerWire.Deserialize<WorkerRequest>(arguments) ?? new WorkerRequest();
+            if (operation == "image-info") return WorkerWire.Json(ImageResolution.Inspect(source));
             if (operation == "repair") return await PdfRepair.RepairedBytes(source);
             if (operation == "diagnose") return WorkerWire.Json(Cli.Diagnose(source));
             if (operation == "stress-parser") return WorkerWire.Json(ProductionChecks.Stress(source));
@@ -142,7 +143,7 @@ namespace Pagivault.Windows
                 {
                     if (renderer.PasswordProtected || request.Page < 0 || request.Page >= renderer.PageCount)
                         throw new InvalidDataException("Choose an existing page in an unencrypted PDF for OCR.");
-                    return WorkerWire.Json(await ScannedText.Recognize(renderer, request.Page));
+                    return WorkerWire.Json(await ScannedText.Recognize(renderer, request.Page, region: request.Region));
                 }
             if (operation == "ocr-copy")
                 using (var renderer = await WindowsRenderer.Open(source))
@@ -154,7 +155,7 @@ namespace Pagivault.Windows
             {
                 var scan = new ClassicPdf(source);
                 using (var renderer = await WindowsRenderer.Open(source))
-                    return await OcrCopy.Searchable(scan, renderer, request.Page);
+                    return await OcrCopy.Searchable(scan, renderer, request.Page, request.Region);
             }
             bool viewing = operation == "display" || operation == "thumbnails" || operation == "render" || operation == "sample-page-region";
             ClassicPdf original = null;
@@ -227,6 +228,8 @@ namespace Pagivault.Windows
             switch (operation)
             {
                 case "export-text": return WorkerWire.Json(DocumentExport.Extract(current, request.Page));
+                case "chapters": return WorkerWire.Json(new PdfChapters(current).Rows);
+                case "pdf-image-dpi": return WorkerWire.Json(PdfImageDpi.Inspect(current, request.Page));
                 case "semantic-preview": return WorkerWire.Json(SemanticPreview.Build(current));
                 case "snapshot": return WorkerWire.Json(Snapshot(current));
                 case "object": return WorkerWire.Bytes(Snippet(current.Raw(current.Resolve(ClassicPdf.Reference(request.Number, request.Generation))), 16000));
@@ -326,6 +329,11 @@ namespace Pagivault.Windows
             foreach (var change in changes)
             {
                 if (change == null) throw new InvalidDataException("Invalid worker edit.");
+                if (change.Kind == "add-chapter")
+                {
+                    journal.AddChapter(change.Page, change.Value);
+                    continue;
+                }
                 if (change.Kind == "language")
                 {
                     journal.Language(change.Value);

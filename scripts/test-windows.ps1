@@ -32,6 +32,21 @@ function Invoke-JsonCommand([int]$ExpectedExit, [string[]]$Arguments) {
     ($response -join "`n") | ConvertFrom-Json
 }
 
+$publicationSource = Join-Path $output 'publication-tools-source.pdf'
+$publicationHash = (Get-FileHash -LiteralPath $publicationSource).Hash
+$tiffInfo = Invoke-JsonCommand 0 @('image-info', (Join-Path $output 'resolution-two-pages.tiff'))
+$placementInfo = Invoke-JsonCommand 0 @('pdf-image-dpi', $publicationSource, '1')
+$chapterOutput = Join-Path $output 'cli-added-chapter.pdf'
+$chapterSave = Invoke-JsonCommand 0 @('add-chapter', $publicationSource, $chapterOutput, '1', 'CLI chapter')
+$chapters = Invoke-JsonCommand 0 @('chapters', $chapterOutput)
+if ($tiffInfo.Frames.Count -ne 2 -or $tiffInfo.Frames[1].DpiX -ne 254 -or !$placementInfo.Complete -or
+    $placementInfo.Images.Count -ne 3 -or $placementInfo.Images[0].DpiX -ne 150 -or
+    $chapterSave.status -ne 'verified' -or $chapters.Count -ne 4 -or $chapters[1].Depth -ne 1 -or
+    $chapters[3].Title -ne 'CLI chapter' -or $chapters[3].Page -ne 1 -or
+    (Get-FileHash -LiteralPath $publicationSource).Hash -ne $publicationHash) {
+    throw 'CLI DPI inspection or chapter append failed its expected values or source preservation.'
+}
+
 $autoTagSource = Join-Path $output 'auto-tag-source.pdf'
 $autoTagTarget = Join-Path $output 'auto-tag-cli.pdf'
 $autoTagRefused = Join-Path $output 'auto-tag-cli-refused.pdf'
@@ -77,6 +92,32 @@ if ($Ocr) {
     if ((Test-Path -LiteralPath $refused) -or (Get-FileHash -LiteralPath $searchableScan).Hash -ne $written) {
         throw 'Searchable OCR published an invalid result or overwrote an existing output.'
     }
+
+    $selected = Invoke-JsonCommand 0 @('ocr-text', $scanSource, '1', '--region', '6', '16', '69', '17')
+    if ($selected.Count -ne 1 -or $selected[0].Text -ne 'SCANNED ENGLISH TEXT' -or
+        $selected[0].X -lt .06 -or $selected[0].Y -lt .16 -or
+        ($selected[0].X + $selected[0].Width) -gt .75 -or ($selected[0].Y + $selected[0].Height) -gt .33) {
+        throw 'CLI regional OCR returned text or coordinates outside the chosen area.'
+    }
+    $selectedText = Join-Path $output 'ocr-selected.txt'
+    $selectedExport = Invoke-JsonCommand 0 @('ocr-text', $scanSource, '1', '--region', '6', '16', '69', '17', '--output', $selectedText)
+    if ($selectedExport.status -ne 'exported' -or $selectedExport.lines -ne 1 -or
+        (Get-Content -LiteralPath $selectedText -Raw).Trim() -ne 'SCANNED ENGLISH TEXT') {
+        throw 'CLI OCR did not export the selected text to TXT.'
+    }
+    $selectedHash = (Get-FileHash -LiteralPath $selectedText).Hash
+    $null = Invoke-JsonCommand 2 @('ocr-text', $scanSource, '1', '--region', '6', '32', '69', '19', '--output', $selectedText)
+    if ((Get-FileHash -LiteralPath $selectedText).Hash -ne $selectedHash) { throw 'CLI OCR overwrote the existing TXT file.' }
+    $regionScan = Join-Path $output 'searchable-cli-region.pdf'
+    $regionText = Join-Path $output 'searchable-cli-region.txt'
+    $regionSave = Invoke-JsonCommand 0 @('searchable-ocr', $scanSource, $regionScan, '--page', '2', '--region', '6', '32', '69', '19')
+    $null = Invoke-JsonCommand 0 @('export', $regionScan, $regionText, '--page', '2')
+    if ($regionSave.status -ne 'verified' -or (Get-Content -LiteralPath $regionText -Raw).Trim() -ne 'Second line stays intact.' -or
+        (Get-FileHash -LiteralPath $scanSource).Hash -ne $scanHash) {
+        throw 'CLI regional searchable OCR did not preserve the source or target only the selected text.'
+    }
+    $null = Invoke-JsonCommand 2 @('searchable-ocr', $scanSource, $refused, '--page', '1', '--region', '95', '15', '12', '15')
+    if (Test-Path -LiteralPath $refused) { throw 'CLI regional OCR published an invalid selection.' }
 }
 
 $original = Join-Path $output 'classic\original.pdf'

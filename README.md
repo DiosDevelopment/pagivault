@@ -3,7 +3,7 @@
 <p align="center">A local Windows workbench for editing, inspecting, and exporting PDFs.</p>
 
 <p align="center">
-  <a href="https://github.com/DiosDevelopment/pagivault/releases/tag/v1.3.0"><img src="https://img.shields.io/badge/Download%201.3.0-14675E?style=for-the-badge" alt="Download Pagivault 1.3.0"></a>&nbsp;
+  <a href="https://github.com/DiosDevelopment/pagivault/releases/tag/v1.3.1"><img src="https://img.shields.io/badge/Download%201.3.1-14675E?style=for-the-badge" alt="Download Pagivault 1.3.1"></a>&nbsp;
   <a href="https://paypal.me/thatonefalcon"><img src="https://img.shields.io/badge/Love%20it%3F%20Support%20it%21-003087?style=for-the-badge&amp;logo=paypal&amp;logoColor=white" alt="Love it? Support it! via PayPal"></a>&nbsp;
   <a href="docs/user-guide/standalone.md"><img src="https://img.shields.io/badge/User%20guide-304057?style=for-the-badge" alt="User guide"></a>&nbsp;
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-304057?style=for-the-badge" alt="License"></a>
@@ -17,8 +17,8 @@
 
 | Architecture | Per-user installer | Portable ZIP |
 | --- | --- | --- |
-| x64 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.0/Pagivault-1.3.0-Windows-x64.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.0/Pagivault-Windows-x64.zip) |
-| x86 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.0/Pagivault-1.3.0-Windows-x86.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.0/Pagivault-Windows-x86.zip) |
+| x64 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.1/Pagivault-1.3.1-Windows-x64.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.1/Pagivault-Windows-x64.zip) |
+| x86 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.1/Pagivault-1.3.1-Windows-x86.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.1/Pagivault-Windows-x86.zip) |
 
 Each package contains the desktop app, CLI, license, and font data notices. The release includes SHA-256 checksums. The same packages are in [dist/](dist/). The binaries are unsigned.
 
@@ -29,6 +29,8 @@ Use x64 on Windows 11 x64. The x86 build targets 32-bit Windows 10 22H2 and was 
 - **Edit PDF text and scans.** Make original-font changes to supported text, use English OCR on rendered text, or draw a region and type a replacement.
 - **Tag an untagged PDF.** Preview suggested headings, paragraphs, lists, figures, tables, and reading order before saving a verified copy.
 - **Make supported scans searchable.** Add an aligned English OCR text layer to an image-only PDF and keep the original page artwork.
+- **Check image DPI.** Inspect stored resolution in TIFF, JPEG, PNG, and BMP files or calculate effective DPI for image placements on a PDF page.
+- **Add PDF chapters.** Create named chapter bookmarks at the current page and navigate existing chapters.
 - **Inspect and remediate PDF structure.** Browse indirect objects, follow findings to evidence, edit headings and table headers, and review page ParentTree associations.
 - **Review reading order and compare revisions.** Preview tagged structure, apply local review policies, and compare accessibility findings alongside structural and raster differences.
 - **Export pages, text, and tables.** Export PNG, JPEG, TXT, HTML, or DOCX, create semantic HTML from tags, and export supported table grids to CSV or XLSX.

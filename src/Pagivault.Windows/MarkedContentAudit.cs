@@ -100,7 +100,7 @@ namespace Pagivault.Windows
             audit.bytesRemaining = allowance;
             var root = new Scope(pdf.Pages[page]);
             var form = pdf.Resolve(reference);
-            var resources = audit.ReadPageResources(pdf.Resolve(pdf.Pages[page]));
+            var resources = pdf.InheritedPageResources(page);
             var scope = audit.ReadForm(root, reference, form, 0, resources, 0);
             remaining -= allowance - audit.bytesRemaining;
             complete = audit.complete;
@@ -175,21 +175,11 @@ namespace Pagivault.Windows
                     Incomplete(scope, null, "The page content could not be decoded within inspection limits.");
                     return scope;
                 }
-                var resources = ReadPageResources(node);
+                var resources = pdf.InheritedPageResources(page);
                 Scan(scope, bytes, resources, resources, 0);
             }
             catch (InvalidDataException error) { Incomplete(scope, null, error.Message); }
             return scope;
-        }
-
-        private PdfValue ReadPageResources(PdfValue node)
-        {
-            for (int depth = 0; node != null && depth < 48; depth++, node = pdf.Dereference(node.Get("Parent")))
-            {
-                var resources = pdf.Dereference(node.Get("Resources"));
-                if (resources != null) return resources;
-            }
-            return null;
         }
 
         private void Scan(Scope scope, byte[] bytes, PdfValue resources, PdfValue pageResources, int depth)
@@ -198,7 +188,7 @@ namespace Pagivault.Windows
             var syntax = new PdfSyntax(bytes, 0, bytes.Length);
             var operands = new List<PdfValue>();
             var marks = new Stack<bool>();
-            bool covered = false;
+            bool covered = false, inText = false;
             while (syntax.Skip())
             {
                 var token = syntax.Read();
@@ -210,8 +200,21 @@ namespace Pagivault.Windows
                 }
                 switch (token.Text)
                 {
-                    case "BI": case "ID": case "EI":
-                        Incomplete(scope, token.Start, "Inline image operators stop inspection of this scope.");
+                    case "BI":
+                        try
+                        {
+                            if (inText || operands.Count != 0) throw new InvalidDataException("Unexpected inline image inside a text object or after operands.");
+                            syntax.ReadInlineImage(pdf, resources);
+                        }
+                        catch (InvalidDataException error)
+                        {
+                            Incomplete(scope, token.Start, error.Message);
+                            return;
+                        }
+                        if (!covered) CountPaint(scope, token.Start);
+                        break;
+                    case "ID": case "EI":
+                        Incomplete(scope, token.Start, "Unexpected inline image delimiter.");
                         return;
                     case "BMC": case "BDC": case "MP": case "DP":
                         bool sequence = token.Text == "BMC" || token.Text == "BDC";
@@ -234,6 +237,8 @@ namespace Pagivault.Windows
                     case "Do":
                         ReadObject(scope, resources, pageResources, depth, token, operands, covered);
                         break;
+                    case "BT": inText = true; break;
+                    case "ET": inText = false; break;
                     default:
                         if (!covered && PaintOperators.Contains(token.Text)) CountPaint(scope, token.Start);
                         break;

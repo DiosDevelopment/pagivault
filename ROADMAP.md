@@ -1,6 +1,6 @@
 # Pagivault roadmap
 
-Pagivault 1.3.0 adds reviewed automatic tagging, searchable scans, and broader accessibility remediation. The themes below describe continuing work. See the [changelog](CHANGELOG.md) for shipped features.
+Pagivault 1.3.1 adds image DPI inspection, chapter bookmarks, and regional OCR. The themes below describe continuing work. See the [changelog](CHANGELOG.md) for shipped features.
 
 1. v1.1 — Accessibility Excellence
 

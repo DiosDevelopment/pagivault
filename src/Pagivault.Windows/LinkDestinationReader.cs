@@ -65,6 +65,17 @@ namespace Pagivault.Windows
             }
         }
 
+        internal int? ChapterPage(PdfValue item)
+        {
+            var result = Inspect(item);
+            const string prefix = "local:";
+            if (result.Identity == null || !result.Identity.StartsWith(prefix, StringComparison.Ordinal)) return null;
+            int separator = result.Identity.IndexOf(':', prefix.Length);
+            string page = result.Identity.Substring(prefix.Length, separator - prefix.Length);
+            int index = pdf.Pages.FindIndex(reference => DocumentAnalysis.ObjectLabel(reference) == page);
+            return index < 0 ? (int?)null : index + 1;
+        }
+
         private static LinkDestinationResult Manual(string evidence, string identity = null)
         {
             return new LinkDestinationResult { Identity = identity, Level = "Manual", Evidence = evidence };

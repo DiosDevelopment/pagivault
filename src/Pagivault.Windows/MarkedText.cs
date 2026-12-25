@@ -45,7 +45,8 @@ namespace Pagivault.Windows
             try
             {
                 var syntax = document.PageContent(page);
-                var fonts = GetFonts(document, page);
+                var resources = GetResources(document, page);
+                var fonts = resources == null ? null : document.Dereference(resources.Get("Font"));
                 if (syntax == null || fonts == null) return new Dictionary<int, string>();
                 while (syntax.Skip())
                 {
@@ -57,7 +58,13 @@ namespace Pagivault.Windows
                         continue;
                     }
                     var op = token.Text;
-                    if (op == "BI") return new Dictionary<int, string>(); // Inline image bytes need a separate parser.
+                    if (op == "BI")
+                    {
+                        if (text || operands.Count != 0) return new Dictionary<int, string>();
+                        syntax.ReadInlineImage(document, resources);
+                        continue;
+                    }
+                    if (op == "ID" || op == "EI") return new Dictionary<int, string>();
                     if (op == "q") savedFonts.Push(decoder);
                     if (op == "Q")
                     {
@@ -149,13 +156,13 @@ namespace Pagivault.Windows
 
         internal static bool IsWordGap(double adjustment) { return adjustment < -180; }
 
-        private static PdfValue GetFonts(ClassicPdf document, int index)
+        private static PdfValue GetResources(ClassicPdf document, int index)
         {
             var page = document.Resolve(document.Pages[index]);
             for (int i = 0; page != null && i < 48; i++)
             {
                 var resources = document.Dereference(page.Get("Resources"));
-                if (resources != null) return document.Dereference(resources.Get("Font"));
+                if (resources != null) return resources;
                 page = document.Dereference(page.Get("Parent"));
             }
             return null;

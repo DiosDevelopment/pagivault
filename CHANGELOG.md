@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.1
+
+- Added image resolution inspection for TIFF, JPEG, PNG, BMP, and GIF, including per-frame TIFF metadata and an unspecified result when physical DPI is absent.
+- Added effective PDF image DPI calculation from pixel dimensions and placed size, including supported inline images and images inside standard Form XObjects.
+- Added PDF chapter bookmarks with navigation, Undo and Redo, and verified Save As.
+- Added selected-area OCR, searchable scan regions, and UTF-8 OCR text export.
+- Improved inspection, native text editing, automatic tagging, and searchable OCR on PDFs with supported inline images. Added direct root ParentTree owner repair.
+
 ## 1.3.0
 
 - Added automatic tagging for supported untagged PDFs, with a reading-order proposal, explicit approval, and verified Save As.

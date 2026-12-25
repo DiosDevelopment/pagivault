@@ -14,7 +14,7 @@ namespace Pagivault.Windows
     {
         internal static bool Handles(string command)
         {
-            return new[] { "inspect", "structure", "validate", "batch", "diff", "privacy", "diagnose", "repair-eof", "suggest", "export", "mark",
+            return new[] { "inspect", "image-info", "pdf-image-dpi", "chapters", "add-chapter", "structure", "validate", "batch", "diff", "privacy", "diagnose", "repair-eof", "suggest", "export", "mark",
                 "text-areas", "replace-text", "ocr-text", "replace-ocr-text", "make-ocr-copy", "searchable-ocr", "auto-tag-preview", "auto-tag", "objects", "object",
                 "compare-findings", "set-heading-level", "set-header-scope", "table-grid", "set-cell-span", "parent-tree", "form-owners", "annotation-owners", "marked-content", "repair-parent-owner", "repair-form-owner", "repair-annotation-owner",
                 "move-tag", "reparent-tag", "wrap-tag", "unwrap-tag", "set-cell-headers", "set-heading-levels", "orphan-tags", "associate-link-annotation", "move-link-annotation",
@@ -75,12 +75,17 @@ namespace Pagivault.Windows
             Console.WriteLine("       Pagivault-Cli mark <file.pdf> <new.pdf> --page N --note X Y \"text\" | --box X Y WIDTH HEIGHT");
             Console.WriteLine("       Mark coordinates are percentages from the top-left of the page.");
             Console.WriteLine("       Pagivault-Cli text-areas <file.pdf> <page>");
-            Console.WriteLine("       Pagivault-Cli ocr-text <file.pdf> <page>");
+            Console.WriteLine("       Pagivault-Cli image-info <image-file>");
+            Console.WriteLine("       Pagivault-Cli pdf-image-dpi <file.pdf> <page>");
+            Console.WriteLine("       Pagivault-Cli chapters <file.pdf>");
+            Console.WriteLine("       Pagivault-Cli add-chapter <file.pdf> <new.pdf> <page> \"chapter title\"");
+            Console.WriteLine("       Pagivault-Cli ocr-text <file.pdf> <page> [--region X Y W H] [--output <new.txt>]");
             Console.WriteLine("       Pagivault-Cli replace-ocr-text <file.pdf> <new.pdf> <page> <ocr-line-id> \"replacement\"");
             Console.WriteLine("       Pagivault-Cli make-ocr-copy <file.pdf> <new.pdf>");
             Console.WriteLine("       Pagivault-Cli auto-tag-preview <file.pdf>");
             Console.WriteLine("       Pagivault-Cli auto-tag <file.pdf> <new.pdf> <approval-from-preview>");
-            Console.WriteLine("       Pagivault-Cli searchable-ocr <file.pdf> <new.pdf> [--page N]");
+            Console.WriteLine("       Pagivault-Cli searchable-ocr <file.pdf> <new.pdf> [--page N [--region X Y W H]]");
+            Console.WriteLine("       OCR region coordinates are percentages of the displayed page from the top left.");
             Console.WriteLine("       Pagivault-Cli replace-text <file.pdf> <new.pdf> <page> <area-id> \"replacement\"");
             Console.WriteLine("Exit 0: checks complete, no review findings or differences in scope");
             Console.WriteLine("Exit 1: review findings or differences | 2: usage, I/O or document error");
@@ -300,9 +305,24 @@ namespace Pagivault.Windows
                     case "inspect":
                     case "structure":
                     case "suggest":
+                    case "image-info":
+                    case "chapters":
                         if (args.Length != 2) break;
                         Console.WriteLine(WorkerWire.Text(await WorkerWire.Data(args[0], null, ReadBytes(args[1]), cancellation)));
                         return 0;
+                    case "add-chapter":
+                        if (args.Length != 5 || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        int chapterPage = ReadPage(args[3]);
+                        await SaveStructureEdit(args[1], args[2], new WorkerEdit { Kind = "add-chapter", Page = chapterPage,
+                            Value = args[4] }, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", page = chapterPage + 1, file = Path.GetFileName(args[2]) }));
+                        return 0;
+                    case "pdf-image-dpi":
+                        if (args.Length != 3) break;
+                        var dpi = await WorkerWire.Request<PdfImageDpiReport>("pdf-image-dpi", new WorkerRequest { Page = ReadPage(args[2]) },
+                            ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(dpi));
+                        return dpi.Complete ? 0 : 1;
                     case "orphan-tags":
                         if (args.Length != 2) break;
                         var orphans = await WorkerWire.Request<OrphanTagReport>("orphan-tags", null, ReadBytes(args[1]), null, cancellation);
@@ -386,9 +406,15 @@ namespace Pagivault.Windows
                         Console.WriteLine(Json(new { status = "exported", file = Path.GetFileName(args[2]) }));
                         return 0;
                     case "ocr-text":
-                        if (args.Length != 3) break;
-                        var ocr = await WorkerWire.Data("ocr-text", new WorkerRequest { Page = ReadPage(args[2]) }, ReadBytes(args[1]), cancellation);
-                        Console.WriteLine(WorkerWire.Text(ocr));
+                        bool writeOcr = args.Length >= 5 && args[args.Length - 2] == "--output";
+                        int ocrArgs = args.Length - (writeOcr ? 2 : 0);
+                        if (ocrArgs != 3 && (ocrArgs != 8 || args[3] != "--region")) break;
+                        string ocrDestination = writeOcr ? args[args.Length - 1] : null;
+                        if (writeOcr && !string.Equals(Path.GetExtension(ocrDestination), ".txt", StringComparison.OrdinalIgnoreCase)) break;
+                        var ocr = await WorkerWire.Data("ocr-text", new WorkerRequest {
+                            Page = ReadPage(args[2]), Region = ocrArgs == 8 ? ReadOcrRegion(args, 4) : null }, ReadBytes(args[1]), cancellation);
+                        if (writeOcr) await ExportRecognizedText(ocrDestination, ocr, cancellation);
+                        else Console.WriteLine(WorkerWire.Text(ocr));
                         return 0;
                     case "text-areas":
                         if (args.Length != 3) break;
@@ -436,10 +462,12 @@ namespace Pagivault.Windows
                         Console.WriteLine(Json(new { status = "verified", file = Path.GetFileName(args[2]) }));
                         return 0;
                     case "searchable-ocr":
-                        if (args.Length != 3 && (args.Length != 5 || args[3] != "--page")) break;
-                        int searchablePage = args.Length == 5 ? ReadPage(args[4]) : -1;
+                        if (args.Length != 3 && ((args.Length != 5 && args.Length != 10) || args[3] != "--page" ||
+                            (args.Length == 10 && args[5] != "--region"))) break;
+                        int searchablePage = args.Length >= 5 ? ReadPage(args[4]) : -1;
+                        var searchableRegion = args.Length == 10 ? ReadOcrRegion(args, 6) : null;
                         var searchableScan = await SandboxDocument.Open(ReadBytes(args[1]), cancellation);
-                        await searchableScan.SaveSearchableScan(args[2], searchablePage, cancellation);
+                        await searchableScan.SaveSearchableScan(args[2], searchablePage, cancellation, searchableRegion);
                         Console.WriteLine(Json(new { status = "verified", file = Path.GetFileName(args[2]) }));
                         return 0;
                     case "mark":
@@ -521,6 +549,27 @@ namespace Pagivault.Windows
             if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out percent) || !(percent >= 0 && percent <= 100))
                 throw new InvalidDataException("Enter a coordinate or size from 0 to 100 percent.");
             return percent / 100;
+        }
+
+        private static TextArea ReadOcrRegion(string[] args, int index)
+        {
+            var area = new TextArea { X = (float)ReadPercent(args[index]), Y = (float)ReadPercent(args[index + 1]),
+                Width = (float)ReadPercent(args[index + 2]), Height = (float)ReadPercent(args[index + 3]) };
+            ScannedText.Selection(area);
+            return area;
+        }
+
+        private static async Task ExportRecognizedText(string destination, byte[] response, CancellationToken cancellation)
+        {
+            var lines = WorkerWire.Deserialize<TextArea[]>(WorkerWire.Text(response));
+            string text = lines.Length == 0 ? "" : string.Join("\n", lines.Select(line => line.Text)) + "\n";
+            cancellation.ThrowIfCancellationRequested();
+            await VerifiedOutput.Publish(destination, WorkerWire.Bytes(text), verified =>
+            {
+                cancellation.ThrowIfCancellationRequested();
+                return Task.FromResult(0);
+            });
+            Console.WriteLine(Json(new { status = "exported", lines = lines.Length, file = Path.GetFileName(destination) }));
         }
 
         internal static WorkerText Diagnose(byte[] bytes)

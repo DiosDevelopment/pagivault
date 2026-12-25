@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.3.0',
+    [string]$Version = '1.3.1',
     [ValidateSet('x64','x86')][string]$Architecture = 'x64',
     [string]$OutputDirectory
 )

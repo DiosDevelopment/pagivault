@@ -376,19 +376,22 @@ namespace Pagivault.Windows
             return x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= image.Width + 1 && y + height <= image.Height + 1;
         }
 
-        internal async Task<TextArea[]> RecognizeText(int page, CancellationToken cancellation)
+        internal async Task<TextArea[]> RecognizeText(int page, CancellationToken cancellation, TextArea region = null)
         {
             TextArea[] cached;
-            if (recognized.TryGetValue(page, out cached)) return cached;
-            var areas = await WorkerWire.Request<TextArea[]>("ocr-text", new WorkerRequest { Page = page },
+            if (region == null && recognized.TryGetValue(page, out cached)) return cached;
+            if (region != null && Count > 0) throw new InvalidDataException("Save and reopen your draft before recognizing a region.");
+            var selection = region == null ? new RectangleF(0, 0, 1, 1) : ScannedText.Selection(region);
+            selection.Inflate(.000002f, .000002f);
+            var areas = await WorkerWire.Request<TextArea[]>("ocr-text", new WorkerRequest { Page = page, Region = region },
                 source, null, cancellation);
             if (areas == null || areas.Length > 320 || areas.Select(area => area == null ? 0 : area.Id).Distinct().Count() != areas.Length ||
                 areas.Any(area => area == null || area.Id < 1 || string.IsNullOrWhiteSpace(area.Text) || area.Text.Length > 200 ||
                     !(area.X >= 0 && area.Y >= 0 && area.Width > 0 && area.Height > 0 &&
                       area.X + area.Width <= 1.000001f && area.Y + area.Height <= 1.000001f) ||
-                    area.PaperColor < 0 || area.PaperColor > 0xffffff))
+                    !selection.Contains(area.Bounds) || area.PaperColor < 0 || area.PaperColor > 0xffffff))
                 throw new InvalidDataException("The worker returned invalid text recognition data.");
-            recognized.Add(page, areas);
+            if (region == null) recognized.Add(page, areas);
             return areas;
         }
 
@@ -422,12 +425,12 @@ namespace Pagivault.Windows
             await SaveVerifiedCopy("ocr-copy", destination, new WorkerRequest { Page = -1 }, cancellation);
         }
 
-        internal async Task SaveSearchableScan(string destination, int page, CancellationToken cancellation)
+        internal async Task SaveSearchableScan(string destination, int page, CancellationToken cancellation, TextArea region = null)
         {
             if (Count > 0) throw new InvalidDataException("Save and reopen your draft before adding searchable OCR.");
             if (!string.Equals(Path.GetExtension(destination), ".pdf", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Choose a .pdf filename for the searchable copy.");
-            await SaveVerifiedCopy("ocr-searchable", destination, new WorkerRequest { Page = page }, cancellation);
+            await SaveVerifiedCopy("ocr-searchable", destination, new WorkerRequest { Page = page, Region = region }, cancellation);
         }
 
         internal Task<AutoTagReport> PreviewAutoTags(CancellationToken cancellation)
