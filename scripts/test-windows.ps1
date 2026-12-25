@@ -524,7 +524,10 @@ if (!$markedScopes.Complete -or $markedScopes.Scopes -ne 4 -or ($duplicates.Scop
     ($duplicates.Mcid -join ',') -ne '0,0' -or $invalid.Count -ne 3 -or ($invalid.Scope -join ',') -ne '27 0 R,27 0 R,27 0 R' -or
     $unmarked.Count -ne 1 -or $unmarked[0].Scope -ne '3 0 R' -or $unmarked[0].Message -notmatch '^1 paint' -or
     !$markedClean.Complete -or $markedClean.Scopes -ne 3 -or $markedClean.Findings.Count -ne 0 -or
-    $markedIncomplete.Complete -or @($markedIncomplete.Findings | Where-Object Kind -eq 'incomplete').Count -ne 2) {
+    $markedIncomplete.Complete -or ($markedIncomplete.Findings.Kind -join ',') -ne 'incomplete,unmarked-paint' -or
+    ($markedIncomplete.Findings.Scope -join ',') -ne '27 0 R,3 0 R' -or
+    $markedIncomplete.Findings[0].Message -notmatch 'calls itself' -or
+    $markedIncomplete.Findings[1].Message -notmatch '^1 paint') {
     throw 'Marked-content inspection confused stream scopes, duplicate invocations, artifacts, or incomplete coverage.'
 }
 if ($noParentTree.KeyStatus -ne 'missing-page-key' -or $noParentTree.Associations.Count -ne 0 -or
