@@ -36,6 +36,13 @@ $publicationSource = Join-Path $output 'publication-tools-source.pdf'
 $publicationHash = (Get-FileHash -LiteralPath $publicationSource).Hash
 $tiffInfo = Invoke-JsonCommand 0 @('image-info', (Join-Path $output 'resolution-two-pages.tiff'))
 $placementInfo = Invoke-JsonCommand 0 @('pdf-image-dpi', $publicationSource, '1')
+$documentDpi = Invoke-JsonCommand 0 @('pdf-image-dpi', (Join-Path $output 'document-image-dpi.pdf'), '--all')
+$incompleteDpi = Invoke-JsonCommand 1 @('pdf-image-dpi', (Join-Path $output 'document-image-dpi-incomplete.pdf'))
+if (!$documentDpi.Complete -or $documentDpi.PagesInspected -ne 4 -or $documentDpi.ImageCount -ne 5 -or
+    $documentDpi.Pages[3].Images[0].DpiX -ne 600 -or $incompleteDpi.Complete -or
+    $incompleteDpi.Pages[1].Complete -or !$incompleteDpi.Pages[3].Complete) {
+    throw 'Document DPI inspection lost placements or its incomplete-page diagnostics.'
+}
 $chapterOutput = Join-Path $output 'cli-added-chapter.pdf'
 $chapterSave = Invoke-JsonCommand 0 @('add-chapter', $publicationSource, $chapterOutput, '1', 'CLI chapter')
 $chapters = Invoke-JsonCommand 0 @('chapters', $chapterOutput)

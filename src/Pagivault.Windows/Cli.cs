@@ -18,7 +18,7 @@ namespace Pagivault.Windows
                 "text-areas", "replace-text", "ocr-text", "replace-ocr-text", "make-ocr-copy", "searchable-ocr", "auto-tag-preview", "auto-tag", "objects", "object",
                 "compare-findings", "set-heading-level", "set-header-scope", "table-grid", "set-cell-span", "parent-tree", "form-owners", "annotation-owners", "marked-content", "repair-parent-owner", "repair-form-owner", "repair-annotation-owner",
                 "move-tag", "reparent-tag", "wrap-tag", "unwrap-tag", "set-cell-headers", "set-heading-levels", "orphan-tags", "associate-link-annotation", "move-link-annotation",
-                "set-link-alt", "set-link-description", "annotation-order", "set-tab-order", "move-annotation-tab", "form-accessibility", "repair-widget-association", "find-tag-type", "validate-profile", "semantic-preview", "export-semantic-html", "export-table", "--help" }.Contains(command);
+                "set-link-alt", "set-link-description", "annotation-order", "set-tab-order", "move-annotation-tab", "form-accessibility", "repair-widget-association", "find-tag-type", "validate-profile", "semantic-preview", "tagged-order-page", "export-semantic-html", "export-table", "--help" }.Contains(command);
         }
 
         internal static string Json(object value)
@@ -71,19 +71,20 @@ namespace Pagivault.Windows
             Console.WriteLine("       Pagivault-Cli validate-profile <file.pdf> <policy.json>");
             Console.WriteLine("       Pagivault-Cli semantic-preview <file.pdf>");
             Console.WriteLine("       Pagivault-Cli export-semantic-html <file.pdf> <new.html>");
+            Console.WriteLine("       Pagivault-Cli tagged-order-page <file.pdf> <page>");
             Console.WriteLine("       Pagivault-Cli export <file.pdf> <new.png|jpg|txt|html|docx> [--page N]");
             Console.WriteLine("       Pagivault-Cli mark <file.pdf> <new.pdf> --page N --note X Y \"text\" | --box X Y WIDTH HEIGHT");
             Console.WriteLine("       Mark coordinates are percentages from the top-left of the page.");
             Console.WriteLine("       Pagivault-Cli text-areas <file.pdf> <page>");
             Console.WriteLine("       Pagivault-Cli image-info <image-file>");
-            Console.WriteLine("       Pagivault-Cli pdf-image-dpi <file.pdf> <page>");
+            Console.WriteLine("       Pagivault-Cli pdf-image-dpi <file.pdf> [<page>|--all]");
             Console.WriteLine("       Pagivault-Cli chapters <file.pdf>");
             Console.WriteLine("       Pagivault-Cli add-chapter <file.pdf> <new.pdf> <page> \"chapter title\"");
             Console.WriteLine("       Pagivault-Cli ocr-text <file.pdf> <page> [--region X Y W H] [--output <new.txt>]");
             Console.WriteLine("       Pagivault-Cli replace-ocr-text <file.pdf> <new.pdf> <page> <ocr-line-id> \"replacement\"");
             Console.WriteLine("       Pagivault-Cli make-ocr-copy <file.pdf> <new.pdf>");
-            Console.WriteLine("       Pagivault-Cli auto-tag-preview <file.pdf>");
-            Console.WriteLine("       Pagivault-Cli auto-tag <file.pdf> <new.pdf> <approval-from-preview>");
+            Console.WriteLine("       Pagivault-Cli auto-tag-preview <file.pdf> [--review <plan.json>]");
+            Console.WriteLine("       Pagivault-Cli auto-tag <file.pdf> <new.pdf> <approval-from-preview> [--review <plan.json>]");
             Console.WriteLine("       Pagivault-Cli searchable-ocr <file.pdf> <new.pdf> [--page N [--region X Y W H]]");
             Console.WriteLine("       OCR region coordinates are percentages of the displayed page from the top left.");
             Console.WriteLine("       Pagivault-Cli replace-text <file.pdf> <new.pdf> <page> <area-id> \"replacement\"");
@@ -318,6 +319,13 @@ namespace Pagivault.Windows
                         Console.WriteLine(Json(new { status = "verified", page = chapterPage + 1, file = Path.GetFileName(args[2]) }));
                         return 0;
                     case "pdf-image-dpi":
+                        if (args.Length == 2 || (args.Length == 3 && args[2] == "--all"))
+                        {
+                            var inventory = await WorkerWire.Request<PdfDocumentImageDpiReport>("pdf-document-image-dpi", null,
+                                ReadBytes(args[1]), null, cancellation);
+                            Console.WriteLine(Json(inventory));
+                            return inventory.Complete ? 0 : 1;
+                        }
                         if (args.Length != 3) break;
                         var dpi = await WorkerWire.Request<PdfImageDpiReport>("pdf-image-dpi", new WorkerRequest { Page = ReadPage(args[2]) },
                             ReadBytes(args[1]), null, cancellation);
@@ -332,6 +340,12 @@ namespace Pagivault.Windows
                         if (args.Length != 3) break;
                         Console.WriteLine(WorkerWire.Text(await WorkerWire.Data("find-tag-type", new WorkerRequest { Format = args[2] },
                             ReadBytes(args[1]), cancellation)));
+                        return 0;
+                    case "tagged-order-page":
+                        if (args.Length != 3) break;
+                        var pageOrder = await WorkerWire.Request<TaggedPageOrder>("tagged-order-regions",
+                            new WorkerRequest { Page = ReadPage(args[2]) }, ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(pageOrder));
                         return 0;
                     case "semantic-preview":
                     case "export-semantic-html":
@@ -444,15 +458,17 @@ namespace Pagivault.Windows
                         Console.WriteLine(Json(new { status = "verified", file = Path.GetFileName(args[2]) }));
                         return 0;
                     case "auto-tag-preview":
-                        if (args.Length != 2) break;
+                        if (args.Length != 2 && (args.Length != 4 || (args[2] != "--review" && args[2] != "--order"))) break;
+                        var editedReview = args.Length == 4 ? ReadAutoTagReview(args[3]) : null;
                         var autoTagSource = await SandboxDocument.Open(ReadBytes(args[1]), cancellation);
-                        var proposal = await autoTagSource.PreviewAutoTags(cancellation);
+                        var proposal = await autoTagSource.PreviewAutoTags(cancellation, editedReview);
                         Console.WriteLine(Json(proposal));
                         return proposal.CanApply ? 0 : 1;
                     case "auto-tag":
-                        if (args.Length != 4) break;
+                        if (args.Length != 4 && (args.Length != 6 || (args[4] != "--review" && args[4] != "--order"))) break;
+                        var approvedReview = args.Length == 6 ? ReadAutoTagReview(args[5]) : null;
                         var autoTagInput = await SandboxDocument.Open(ReadBytes(args[1]), cancellation);
-                        await autoTagInput.SaveAutoTags(args[2], args[3], cancellation);
+                        await autoTagInput.SaveAutoTags(args[2], args[3], cancellation, approvedReview);
                         Console.WriteLine(Json(new { status = "verified", file = Path.GetFileName(args[2]) }));
                         return 0;
                     case "make-ocr-copy":
@@ -500,6 +516,47 @@ namespace Pagivault.Windows
         }
 
         private static byte[] ReadBytes(string path) { return ClassicPdf.ReadFile(path); }
+
+        private static AutoTagReviewPlan ReadAutoTagReview(string path)
+        {
+            const int limit = 256 * 1024;
+            using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var bytes = new BinaryReader(input))
+            {
+                if (input.Length == 0 || input.Length > limit)
+                    throw new InvalidDataException("Choose a nonempty tag review plan of up to 256 KiB.");
+                var data = bytes.ReadBytes((int)input.Length);
+                int bom = data.Length >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf ? 3 : 0;
+                var json = new System.Text.UTF8Encoding(false, true).GetString(data, bom, data.Length - bom);
+                var root = new JavaScriptSerializer { MaxJsonLength = limit, RecursionLimit = 12 }.DeserializeObject(json) as Dictionary<string, object>;
+                object basis, groups;
+                object roles;
+                if (root == null || !root.TryGetValue("Basis", out basis) || !(basis is string) ||
+                    root.Keys.Any(key => key != "Basis" && key != "Groups" && key != "Roles") ||
+                    (root.TryGetValue("Groups", out groups) && !(groups is object[])) ||
+                    (root.TryGetValue("Roles", out roles) && !(roles is object[])))
+                    throw new InvalidDataException("Use a review plan with a Basis string and a Groups or Roles array.");
+                return new AutoTagReviewPlan { Basis = (string)basis, Groups = (groups as object[] ?? new object[0]).Select(value =>
+                {
+                    var group = value as Dictionary<string, object>;
+                    object parent, children;
+                    if (group == null || group.Count != 2 || !group.TryGetValue("Parent", out parent) || !(parent is int) ||
+                        !group.TryGetValue("Children", out children) || !(children is object[]) ||
+                        ((object[])children).Any(child => !(child is int)))
+                        throw new InvalidDataException("Use integer Parent and Children IDs from the current preview.");
+                    return new AutoTagSiblingOrder { Parent = (int)parent, Children = ((object[])children).Cast<int>().ToArray() };
+                }).ToArray(), Roles = (roles as object[] ?? new object[0]).Select(value =>
+                {
+                    var change = value as Dictionary<string, object>;
+                    object id, role, scope;
+                    if (change == null || change.Keys.Any(key => key != "Id" && key != "Role" && key != "Scope") ||
+                        !change.TryGetValue("Id", out id) || !(id is int) || !change.TryGetValue("Role", out role) || !(role is string) ||
+                        (change.TryGetValue("Scope", out scope) && scope != null && !(scope is string)))
+                        throw new InvalidDataException("Use an integer Id, a Role string and optional Scope string for each role change.");
+                    return new AutoTagRoleChange { Id = (int)id, Role = (string)role, Scope = (string)scope };
+                }).ToArray() };
+            }
+        }
 
         private static async Task SaveStructureEdit(string source, string destination, WorkerEdit edit, CancellationToken cancellation)
         {

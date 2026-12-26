@@ -90,12 +90,15 @@ namespace Pagivault.Windows
             else
             {
                 var reader = new TaggedTextReader(document);
-                var seen = new HashSet<Tuple<int, int>>();
+                var seen = new HashSet<Tuple<int, string, int>>();
                 foreach (var tag in PdfEdits.Flatten(document.Tags))
                 {
+                    int id = tag.FormStream == null ? tag.Mcid : tag.FormMcid;
                     if (tag.Page < 0 || (requested >= 0 && tag.Page != requested) ||
-                        tag.Mcid < 0 || tag.Role == "Figure" || !seen.Add(Tuple.Create(tag.Page, tag.Mcid))) continue;
+                        id < 0 || tag.Role == "Figure") continue;
                     string text = reader.Read(tag);
+                    if (text == null || !seen.Add(Tuple.Create(tag.Page,
+                        tag.FormStream == null ? null : DocumentAnalysis.ObjectLabel(tag.FormStream), id))) continue;
                     if (text != null && text.Length > 64000) throw new InvalidDataException("One text block exceeds the export budget.");
                     string role = Heading(tag.Role) == 0 ? "P" : tag.Role;
                     append(tag.Page, role, text);
@@ -180,6 +183,9 @@ namespace Pagivault.Windows
         private readonly ClassicPdf document;
         private readonly Dictionary<int, IDictionary<int, string>> pages = new Dictionary<int, IDictionary<int, string>>();
         private readonly Queue<int> cachedPages = new Queue<int>();
+        private readonly Dictionary<int, FormOwnerReport> formReports = new Dictionary<int, FormOwnerReport>();
+        private readonly Dictionary<Tuple<int, string>, IDictionary<int, string>> formTexts =
+            new Dictionary<Tuple<int, string>, IDictionary<int, string>>();
         private int remainingScans;
 
         internal TaggedTextReader(ClassicPdf document, int maximumScans = int.MaxValue)
@@ -190,10 +196,43 @@ namespace Pagivault.Windows
 
         internal string Read(PdfTag tag)
         {
-            if (tag.Page < 0 || tag.Mcid < 0) return null;
+            if (tag.Page < 0) return null;
+            if (tag.FormStream != null) return ReadForm(tag);
+            if (tag.Mcid < 0) return null;
             string actual = DocumentAnalysis.Text(tag.Dictionary.Get("ActualText"));
             if (!string.IsNullOrWhiteSpace(actual)) return actual;
             return Read(tag.Page, tag.Mcid);
+        }
+
+        private string ReadForm(PdfTag tag)
+        {
+            FormOwnerReport report;
+            if (!formReports.TryGetValue(tag.Page, out report))
+            {
+                if (remainingScans == 0) return null;
+                remainingScans--;
+                if (formReports.Count == 16) formReports.Clear();
+                formReports.Add(tag.Page, report = document.InspectFormOwners(tag.Page));
+            }
+            if (!report.Complete) return null;
+            string name = DocumentAnalysis.ObjectLabel(tag.FormStream);
+            var form = report.Forms.FirstOrDefault(scope => scope.Object == name && scope.InvocationSites == 1 && scope.KeyStatus == "owner-array");
+            var owner = form == null ? null : form.Associations.FirstOrDefault(slot => slot.Mcid == tag.FormMcid);
+            if (owner == null || owner.ContentStatus != "sequence-present" || owner.OwnerStatus != "matched" ||
+                owner.MappedOwner != DocumentAnalysis.ObjectLabel(tag.Reference)) return null;
+            string actual = DocumentAnalysis.Text(tag.Dictionary.Get("ActualText"));
+            if (!string.IsNullOrWhiteSpace(actual)) return actual;
+            var key = Tuple.Create(tag.Page, name);
+            IDictionary<int, string> values;
+            if (!formTexts.TryGetValue(key, out values))
+            {
+                if (remainingScans == 0) return null;
+                remainingScans--;
+                if (formTexts.Count == 16) formTexts.Clear();
+                formTexts.Add(key, values = MarkedText.ReadFormForExport(document, tag.Page, tag.FormStream));
+            }
+            string text;
+            return values.TryGetValue(tag.FormMcid, out text) ? text : null;
         }
 
         internal string Read(int pageIndex, int mcid)

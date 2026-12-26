@@ -27,6 +27,8 @@ namespace Pagivault.Windows
         internal string Role;
         internal int Page = -1;
         internal int Mcid = -1;
+        internal int FormMcid = -1;
+        internal PdfValue FormStream;
         internal int? ClaimedMcid;
         internal readonly List<PdfTag> Children = new List<PdfTag>();
     }
@@ -534,6 +536,18 @@ namespace Pagivault.Windows
                         int claimed = mcid.Integer();
                         tag.ClaimedMcid = claimed;
                         if (claimed >= 0 && HasOwner(tag.Page, claimed, item)) tag.Mcid = claimed;
+                    }
+                    else if (itemContent != null && Named(itemContent.Get("Type"), "MCR") &&
+                        itemContent.Get("Stm") != null && itemContent.Get("Stm").Kind == "reference" &&
+                        itemContent.Get("StmOwn") == null && itemContent.Get("MCID") != null && itemContent.Get("MCID").Kind == "number" &&
+                        (itemContent.Get("Pg") == null || Same(itemContent.Get("Pg"), currentPage)))
+                    {
+                        int claimed;
+                        if (int.TryParse(itemContent.Get("MCID").Text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out claimed) && claimed >= 0)
+                        {
+                            tag.FormMcid = claimed;
+                            tag.FormStream = itemContent.Get("Stm");
+                        }
                     }
                 }
                 results.Add(tag);

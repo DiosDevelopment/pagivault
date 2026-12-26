@@ -135,9 +135,18 @@ namespace Pagivault.Windows
             if (operation == "auto-tag-preview" || operation == "auto-tag")
             {
                 var proposal = new AutoTag(new ClassicPdf(source));
-                if (operation == "auto-tag-preview") return WorkerWire.Json(proposal.Report);
-                return await proposal.Build(request.Approval);
+                if (operation == "auto-tag-preview") return WorkerWire.Json(proposal.Review(request.TagReview));
+                return await proposal.Build(request.Approval, request.TagReview);
             }
+            if (operation == "auto-tag-page")
+                using (var renderer = await WindowsRenderer.Open(source))
+                {
+                    if (renderer.PasswordProtected || request.Page < 0 || request.Page >= renderer.PageCount)
+                        throw new InvalidDataException("Choose an existing page in an unencrypted PDF for review.");
+                    double zoom = renderer.ZoomForRaster(request.Page, 2, 1440, 1600000);
+                    using (var raster = await renderer.Render(request.Page, zoom))
+                        return WireFrame.Encode(raster);
+                }
             if (operation == "ocr-text")
                 using (var renderer = await WindowsRenderer.Open(source))
                 {
@@ -157,7 +166,8 @@ namespace Pagivault.Windows
                 using (var renderer = await WindowsRenderer.Open(source))
                     return await OcrCopy.Searchable(scan, renderer, request.Page, request.Region);
             }
-            bool viewing = operation == "display" || operation == "thumbnails" || operation == "render" || operation == "sample-page-region";
+            bool viewing = operation == "display" || operation == "thumbnails" || operation == "render" ||
+                operation == "sample-page-region" || operation == "tagged-order-page";
             ClassicPdf original = null;
             string inspectionError = null;
             try { original = new ClassicPdf(source); }
@@ -185,6 +195,14 @@ namespace Pagivault.Windows
                         throw new InvalidDataException("Choose an existing page.");
                     if (operation == "sample-page-region")
                         return WorkerWire.Json(await ScannedText.SamplePaper(renderer, request.Page, request.Region));
+                    if (operation == "tagged-order-page")
+                    {
+                        if (journal == null) throw new InvalidDataException("The tagged reading-order preview requires an inspectable document.");
+                        var order = TaggedPageOrder.Read(journal.Preview(), request.Page);
+                        var scale = renderer.ZoomForRaster(request.Page, 2, 1440, 1600000);
+                        using (var bitmap = await renderer.Render(request.Page, scale))
+                            return DisplayPacket(WorkerWire.Json(order), WireFrame.Encode(bitmap), 1024 * 1024);
+                    }
                     if (operation == "display" && request.CheckVisualDraft && journal != null)
                     {
                         var bounds = journal.VisualBounds(request.Page);
@@ -213,14 +231,7 @@ namespace Pagivault.Windows
                             Zoom = zoom,
                             Tags = original == null ? new RegionSnapshot[0] : Regions(original, request),
                             Text = journal == null ? new TextArea[0] : TextAreas(journal, request) });
-                        using (var output = new MemoryStream())
-                        using (var writer = new BinaryWriter(output, Utf8, true))
-                        {
-                            WritePart(writer, regions, 262144);
-                            writer.Write(frame);
-                            writer.Flush();
-                            return output.ToArray();
-                        }
+                        return DisplayPacket(regions, frame);
                     }
                 }
             }
@@ -230,7 +241,9 @@ namespace Pagivault.Windows
                 case "export-text": return WorkerWire.Json(DocumentExport.Extract(current, request.Page));
                 case "chapters": return WorkerWire.Json(new PdfChapters(current).Rows);
                 case "pdf-image-dpi": return WorkerWire.Json(PdfImageDpi.Inspect(current, request.Page));
+                case "pdf-document-image-dpi": return WorkerWire.Json(PdfImageDpi.InspectDocument(current));
                 case "semantic-preview": return WorkerWire.Json(SemanticPreview.Build(current));
+                case "tagged-order-regions": return WorkerWire.Json(TaggedPageOrder.Read(current, request.Page));
                 case "snapshot": return WorkerWire.Json(Snapshot(current));
                 case "object": return WorkerWire.Bytes(Snippet(current.Raw(current.Resolve(ClassicPdf.Reference(request.Number, request.Generation))), 16000));
                 case "objects": return WorkerWire.Json(current.BrowseObjects(request.Page));
@@ -297,6 +310,18 @@ namespace Pagivault.Windows
             if (renderer.PageCount > 0 && !renderer.PasswordProtected) return renderer;
             renderer.Dispose();
             throw new InvalidDataException("Password-protected PDFs and PDFs with no readable pages cannot be opened.");
+        }
+
+        private static byte[] DisplayPacket(byte[] overlays, byte[] frame, int limit = 262144)
+        {
+            using (var output = new MemoryStream())
+            using (var writer = new BinaryWriter(output, Utf8, true))
+            {
+                WritePart(writer, overlays, limit);
+                writer.Write(frame);
+                writer.Flush();
+                return output.ToArray();
+            }
         }
 
         private static async Task<byte[]> Thumbnails(WindowsRenderer renderer, WorkerRequest request)
@@ -433,6 +458,8 @@ namespace Pagivault.Windows
             {
                 Number = tag.Reference.Number, Generation = tag.Reference.Generation,
                 Type = tag.Dictionary.Get("S").Text, Role = tag.Role, Page = tag.Page, Mcid = tag.Mcid,
+                FormStream = tag.FormStream == null ? null : DocumentAnalysis.ObjectLabel(tag.FormStream),
+                FormMcid = tag.FormStream == null ? (int?)null : tag.FormMcid,
                 Alt = Snippet(tag.Role == "Link" ? document.ReadLinkDescription(tag.Dictionary.Get("Alt")) :
                     DocumentAnalysis.Text(tag.Dictionary.Get("Alt")), 4096),
                 ActualText = Snippet(DocumentAnalysis.Text(tag.Dictionary.Get("ActualText")), 4096),

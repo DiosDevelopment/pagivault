@@ -25,13 +25,18 @@ namespace Pagivault.Windows
             return Read(document, page, false, true);
         }
 
+        internal static IDictionary<int, string> ReadFormForExport(ClassicPdf document, int page, PdfValue form)
+        {
+            return Read(document, page, false, true, form);
+        }
+
         internal static string ReadUntaggedPage(ClassicPdf document, int page)
         {
             string value;
             return Read(document, page, true, true).TryGetValue(0, out value) ? value : null;
         }
 
-        private static IDictionary<int, string> Read(ClassicPdf document, int page, bool wholePage, bool export)
+        private static IDictionary<int, string> Read(ClassicPdf document, int page, bool wholePage, bool export, PdfValue form = null)
         {
             var result = new Dictionary<int, StringBuilder>();
             var invalid = new HashSet<int>();
@@ -44,8 +49,15 @@ namespace Pagivault.Windows
             bool text = false, newLine = false;
             try
             {
-                var syntax = document.PageContent(page);
-                var resources = GetResources(document, page);
+                PdfSyntax syntax;
+                var resources = document.InheritedPageResources(page);
+                if (form == null) syntax = document.PageContent(page);
+                else
+                {
+                    var bytes = document.DecodedStream(form, 1024 * 1024);
+                    syntax = new PdfSyntax(bytes, 0, bytes.Length);
+                    resources = document.Dereference(document.Resolve(form).Get("Resources")) ?? resources;
+                }
                 var fonts = resources == null ? null : document.Dereference(resources.Get("Font"));
                 if (syntax == null || fonts == null) return new Dictionary<int, string>();
                 while (syntax.Skip())
@@ -89,7 +101,13 @@ namespace Pagivault.Windows
                     if (op == "BDC" || op == "BMC")
                     {
                         if (operands.Count != (op == "BDC" ? 2 : 1)) return new Dictionary<int, string>();
-                        var mcid = op == "BDC" ? operands[1].Get("MCID") : null;
+                        var property = op == "BDC" ? operands[1] : null;
+                        if (property != null && property.Kind == "name" && resources != null)
+                        {
+                            var properties = document.Dereference(resources.Get("Properties"));
+                            property = properties == null ? null : document.Dereference(properties.Get(property.Text));
+                        }
+                        var mcid = property == null || operands[0].IsName("Artifact") ? null : property.Get("MCID");
                         int id = mcid == null ? -1 : mcid.Integer();
                         if (id >= 0 && !seen.Add(id)) invalid.Add(id);
                         marks.Push(id);
@@ -155,18 +173,6 @@ namespace Pagivault.Windows
         }
 
         internal static bool IsWordGap(double adjustment) { return adjustment < -180; }
-
-        private static PdfValue GetResources(ClassicPdf document, int index)
-        {
-            var page = document.Resolve(document.Pages[index]);
-            for (int i = 0; page != null && i < 48; i++)
-            {
-                var resources = document.Dereference(page.Get("Resources"));
-                if (resources != null) return resources;
-                page = document.Dereference(page.Get("Parent"));
-            }
-            return null;
-        }
 
         private static Func<byte[], string> Decoder(ClassicPdf document, PdfValue reference, bool export)
         {

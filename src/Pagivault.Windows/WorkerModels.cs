@@ -21,6 +21,8 @@ namespace Pagivault.Windows
         public string Role { get; set; }
         public int Page { get; set; }
         public int Mcid { get; set; }
+        public string FormStream { get; set; }
+        public int? FormMcid { get; set; }
         public string Alt { get; set; }
         public string ActualText { get; set; }
         public string Dictionary { get; set; }
@@ -132,6 +134,7 @@ namespace Pagivault.Windows
         public int Generation { get; set; }
         public string Format { get; set; }
         public string Approval { get; set; }
+        public AutoTagReviewPlan TagReview { get; set; }
         public bool Visual { get; set; }
         public bool CheckVisualDraft { get; set; }
         public TextArea Region { get; set; }
@@ -433,18 +436,43 @@ namespace Pagivault.Windows
             await SaveVerifiedCopy("ocr-searchable", destination, new WorkerRequest { Page = page, Region = region }, cancellation);
         }
 
-        internal Task<AutoTagReport> PreviewAutoTags(CancellationToken cancellation)
+        internal Task<AutoTagReport> PreviewAutoTags(CancellationToken cancellation, AutoTagReviewPlan review = null)
         {
             if (Count > 0) throw new InvalidDataException("Save and reopen your draft before proposing new tags.");
-            return WorkerWire.Request<AutoTagReport>("auto-tag-preview", new WorkerRequest(), source, null, cancellation);
+            return WorkerWire.Request<AutoTagReport>("auto-tag-preview", new WorkerRequest { TagReview = review }, source, null, cancellation);
         }
 
-        internal Task SaveAutoTags(string destination, string approval, CancellationToken cancellation)
+        internal async Task<Bitmap> RenderAutoTagPage(int page, CancellationToken cancellation)
+        {
+            var frame = await WorkerWire.Data("auto-tag-page", new WorkerRequest { Page = page }, source, cancellation);
+            return WireFrame.Decode(frame);
+        }
+
+        internal async Task<Tuple<TaggedPageOrder, Bitmap>> ReadTaggedOrderPage(int page, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = page;
+            var packet = await WorkerWire.Data("tagged-order-page", request, source, cancellation);
+            using (var bytes = new MemoryStream(packet, false))
+            using (var input = new BinaryReader(bytes))
+            {
+                int length = input.ReadInt32();
+                if (length <= 0 || length > 1024 * 1024 || length >= bytes.Length - bytes.Position)
+                    throw new InvalidDataException("Invalid tagged reading-order frame from the worker.");
+                var order = WorkerWire.Deserialize<TaggedPageOrder>(WorkerWire.Text(input.ReadBytes(length)));
+                if (order == null || order.Page != page + 1 || order.Regions == null || order.Regions.Length > 600 ||
+                    order.Regions.Any(region => region == null || region.Number <= 0 || string.IsNullOrEmpty(region.Role)))
+                    throw new InvalidDataException("Invalid tagged reading-order data from the worker.");
+                return Tuple.Create(order, WireFrame.Decode(input.ReadBytes((int)(bytes.Length - bytes.Position))));
+            }
+        }
+
+        internal Task SaveAutoTags(string destination, string approval, CancellationToken cancellation, AutoTagReviewPlan review = null)
         {
             if (Count > 0) throw new InvalidDataException("Save and reopen your draft before creating a tagged copy.");
             if (!string.Equals(Path.GetExtension(destination), ".pdf", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Choose a .pdf filename for the tagged copy.");
-            return SaveVerifiedCopy("auto-tag", destination, new WorkerRequest { Approval = approval }, cancellation);
+            return SaveVerifiedCopy("auto-tag", destination, new WorkerRequest { Approval = approval, TagReview = review }, cancellation);
         }
 
         private async Task SaveVerifiedCopy(string operation, string destination, WorkerRequest request, CancellationToken cancellation)

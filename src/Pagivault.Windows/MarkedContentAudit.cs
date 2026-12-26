@@ -41,6 +41,15 @@ namespace Pagivault.Windows
             internal readonly Dictionary<Scope, int> FormCalls = new Dictionary<Scope, int>();
             internal readonly HashSet<Scope> CoveredFormCalls = new HashSet<Scope>();
             internal HashSet<int> PaintOffsets;
+            internal Dictionary<int, PdfTransform> FigureForms;
+            internal Dictionary<int, Scope> FormSites;
+            internal byte[] Content;
+            internal PdfValue Resources;
+            internal bool ImageOnly, HasImages;
+            internal int ImageGraphicsDepth;
+            internal PdfTransform FigureBox;
+            internal PdfTransform FormMatrix;
+            internal bool HasFormGeometry;
             internal bool Complete = true;
             internal int InvocationSites;
             internal int? FirstUncoveredPaint;
@@ -50,6 +59,13 @@ namespace Pagivault.Windows
             {
                 Reference = reference;
                 Name = DocumentAnalysis.ObjectLabel(reference);
+            }
+
+            internal void CaptureTagPaint()
+            {
+                PaintOffsets = new HashSet<int>();
+                FigureForms = new Dictionary<int, PdfTransform>();
+                FormSites = new Dictionary<int, Scope>();
             }
         }
 
@@ -163,7 +179,7 @@ namespace Pagivault.Windows
         {
             var reference = pdf.Pages[page];
             var scope = new Scope(reference);
-            if (capturePaint) scope.PaintOffsets = new HashSet<int>();
+            if (capturePaint) scope.CaptureTagPaint();
             try
             {
                 var node = pdf.Resolve(reference);
@@ -184,6 +200,11 @@ namespace Pagivault.Windows
 
         private void Scan(Scope scope, byte[] bytes, PdfValue resources, PdfValue pageResources, int depth)
         {
+            if (capturePaint)
+            {
+                scope.Content = bytes;
+                scope.Resources = resources;
+            }
             bytesRemaining -= bytes.Length;
             var syntax = new PdfSyntax(bytes, 0, bytes.Length);
             var operands = new List<PdfValue>();
@@ -198,6 +219,7 @@ namespace Pagivault.Windows
                     if (operands.Count > 32) throw new InvalidDataException("Marked-content operands exceed the inspection limit.");
                     continue;
                 }
+                if (scope.ImageOnly) CheckFigureOperator(scope, token.Text, operands);
                 switch (token.Text)
                 {
                     case "BI":
@@ -212,6 +234,7 @@ namespace Pagivault.Windows
                             return;
                         }
                         if (!covered) CountPaint(scope, token.Start);
+                        scope.HasImages = true;
                         break;
                     case "ID": case "EI":
                         Incomplete(scope, token.Start, "Unexpected inline image delimiter.");
@@ -247,6 +270,28 @@ namespace Pagivault.Windows
             }
             if (marks.Count != 0 || operands.Count != 0)
                 Incomplete(scope, syntax.Position, "Unclosed marked content or trailing operands.");
+            if (scope.ImageGraphicsDepth != 0) scope.ImageOnly = false;
+        }
+
+        private static void CheckFigureOperator(Scope scope, string op, List<PdfValue> operands)
+        {
+            switch (op)
+            {
+                case "q":
+                    scope.ImageGraphicsDepth++;
+                    scope.ImageOnly = operands.Count == 0 && scope.ImageGraphicsDepth <= 48;
+                    break;
+                case "Q":
+                    scope.ImageGraphicsDepth--;
+                    scope.ImageOnly = operands.Count == 0 && scope.ImageGraphicsDepth >= 0;
+                    break;
+                case "cm":
+                    try { scope.ImageOnly = PdfTransform.Read(operands).Invertible; }
+                    catch (InvalidDataException) { scope.ImageOnly = false; }
+                    break;
+                case "Do": case "BI": break;
+                default: scope.ImageOnly = false; break;
+            }
         }
 
         private bool ReadMark(Scope scope, PdfValue resources, List<PdfValue> operands, PdfValue token, bool sequence)
@@ -313,6 +358,14 @@ namespace Pagivault.Windows
             if (ClassicPdf.Named(value.Get("Subtype"), "Image"))
             {
                 if (!covered && value.Get("StructParent") == null) CountPaint(scope, token.Start);
+                if (scope.ImageOnly)
+                {
+                    var width = pdf.Dereference(value.Get("Width"));
+                    var height = pdf.Dereference(value.Get("Height"));
+                    scope.ImageOnly = value.Get("OC") == null && value.Get("OPI") == null &&
+                        width != null && width.Integer() > 0 && height != null && height.Integer() > 0;
+                    scope.HasImages |= scope.ImageOnly;
+                }
                 return;
             }
             if (!ClassicPdf.Named(value.Get("Subtype"), "Form"))
@@ -331,7 +384,25 @@ namespace Pagivault.Windows
             scope.FormCalls.TryGetValue(child, out count);
             scope.FormCalls[child] = Math.Min(2, count + 1);
             if (covered || value.Get("StructParent") != null) scope.CoveredFormCalls.Add(child);
-            else scope.UncoveredForms.Add(child);
+            else
+            {
+                scope.UncoveredForms.Add(child);
+                if (child.ImageOnly && child.Complete && child.HasImages && scope.FigureForms != null)
+                {
+                    CountPaint(scope, token.Start);
+                    if (scope.UncoveredPaint <= 8000) scope.FigureForms.Add(token.Start, child.FigureBox);
+                }
+                else if (scope.FormSites != null)
+                {
+                    if (scope.FormSites.Count == 512) Incomplete(scope, token.Start, "Form placement inspection exceeds the tagging budget.");
+                    else scope.FormSites.Add(token.Start, child);
+                }
+            }
+            if (scope.ImageOnly)
+            {
+                scope.ImageOnly = child.ImageOnly && child.Complete;
+                scope.HasImages |= child.HasImages;
+            }
         }
 
         private Scope ReadForm(Scope caller, PdfValue reference, PdfValue value, int offset, PdfValue pageResources, int depth)
@@ -356,12 +427,41 @@ namespace Pagivault.Windows
             try
             {
                 var resources = pdf.Dereference(value.Get("Resources")) ?? pageResources;
+                if (capturePaint)
+                {
+                    scope.CaptureTagPaint();
+                    scope.HasFormGeometry = TryFigureBox(value, out scope.FormMatrix, out scope.FigureBox);
+                    scope.ImageOnly = scope.HasFormGeometry;
+                }
                 var bytes = pdf.DecodedStream(reference, Math.Min(bytesRemaining, StreamLimit));
                 Scan(scope, bytes, resources, pageResources, depth);
             }
             catch (InvalidDataException error) { Incomplete(scope, null, error.Message); }
             finally { open.Remove(scope); }
             return scope;
+        }
+
+        private bool TryFigureBox(PdfValue form, out PdfTransform transform, out PdfTransform box)
+        {
+            transform = box = PdfTransform.Identity;
+            if (form.Get("OC") != null || form.Get("OPI") != null || form.Get("StructParent") != null ||
+                form.Get("StructParents") != null || form.Get("F") != null || form.Get("FFilter") != null ||
+                form.Get("FDecodeParms") != null) return false;
+            try
+            {
+                var bounds = pdf.Dereference(form.Get("BBox"));
+                if (bounds == null || bounds.Items == null || bounds.Items.Count != 4) return false;
+                var type = pdf.Dereference(form.Get("FormType"));
+                if (type != null && type.Integer() != 1) return false;
+                var matrix = pdf.Dereference(form.Get("Matrix"));
+                transform = matrix == null ? PdfTransform.Identity : PdfTransform.Read(matrix.Items);
+                double left = bounds.Items[0].Real(), bottom = bounds.Items[1].Real();
+                double width = bounds.Items[2].Real() - left, height = bounds.Items[3].Real() - bottom;
+                if (!(width > 0 && height > 0)) return false;
+                box = transform.Then(new PdfTransform { A = width, D = height, X = left, Y = bottom });
+                return box.Invertible;
+            }
+            catch (InvalidDataException) { return false; }
         }
 
         private static void CountPaint(Scope scope, int offset)

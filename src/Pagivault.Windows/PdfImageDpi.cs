@@ -14,6 +14,22 @@ namespace Pagivault.Windows
                 C = A * inner.C + C * inner.D, D = B * inner.C + D * inner.D,
                 X = A * inner.X + C * inner.Y + X, Y = B * inner.X + D * inner.Y + Y };
         }
+
+        internal static PdfTransform Read(IList<PdfValue> values)
+        {
+            if (values == null || values.Count != 6) throw new InvalidDataException("A PDF transformation must have six numeric entries.");
+            return new PdfTransform { A = values[0].Real(), B = values[1].Real(), C = values[2].Real(),
+                D = values[3].Real(), X = values[4].Real(), Y = values[5].Real() };
+        }
+
+        internal bool Invertible
+        {
+            get
+            {
+                double determinant = A * D - B * C;
+                return determinant != 0 && !double.IsInfinity(determinant) && !double.IsNaN(determinant);
+            }
+        }
     }
 
     internal sealed class PdfImagePlacement
@@ -37,21 +53,65 @@ namespace Pagivault.Windows
         public string Notice { get; set; }
     }
 
+    internal sealed class PdfDocumentImageDpiReport
+    {
+        public int PageCount { get; set; }
+        public int PagesInspected { get { return Pages.Count; } }
+        public int ImageCount { get; set; }
+        public bool Complete { get; set; }
+        public List<PdfImageDpiReport> Pages { get; set; }
+        public string Notice { get; set; }
+    }
+
     internal sealed class PdfImageDpi
     {
+        private const int PageByteLimit = 8 * 1024 * 1024;
+        private const int DocumentByteLimit = 128 * 1024 * 1024;
+        private const int DocumentImageLimit = 16000;
         private readonly ClassicPdf pdf;
         private readonly PdfImageDpiReport report;
         private readonly HashSet<string> forms = new HashSet<string>(StringComparer.Ordinal);
         private readonly double inchesPerUnit;
-        private int remaining = 8 * 1024 * 1024;
+        private readonly int imageLimit;
+        private int remaining;
 
-        private PdfImageDpi(ClassicPdf pdf, PdfImageDpiReport report, double inchesPerUnit)
-        { this.pdf = pdf; this.report = report; this.inchesPerUnit = inchesPerUnit; }
+        private PdfImageDpi(ClassicPdf pdf, PdfImageDpiReport report, double inchesPerUnit, int bytes, int images)
+        { this.pdf = pdf; this.report = report; this.inchesPerUnit = inchesPerUnit; remaining = bytes; imageLimit = images; }
 
         internal static PdfImageDpiReport Inspect(ClassicPdf pdf, int page)
         {
+            int budget = PageByteLimit;
+            return Inspect(pdf, page, ref budget, 512);
+        }
+
+        internal static PdfDocumentImageDpiReport InspectDocument(ClassicPdf pdf)
+        {
+            int bytes = DocumentByteLimit;
+            var result = new PdfDocumentImageDpiReport { PageCount = pdf.Pages.Count, Complete = true,
+                Pages = new List<PdfImageDpiReport>() };
+            for (int page = 0; page < pdf.Pages.Count; page++)
+            {
+                int images = DocumentImageLimit - result.ImageCount;
+                if (bytes <= 0 || images <= 0)
+                {
+                    result.Complete = false;
+                    result.Notice = "The document inspection limit was reached. Use the page inspector for remaining pages.";
+                    break;
+                }
+                var report = Inspect(pdf, page, ref bytes, images);
+                result.Pages.Add(report);
+                result.ImageCount += report.Images.Count;
+                result.Complete &= report.Complete;
+            }
+            return result;
+        }
+
+        private static PdfImageDpiReport Inspect(ClassicPdf pdf, int page, ref int budget, int imageLimit)
+        {
             if (page < 0 || page >= pdf.Pages.Count) throw new InvalidDataException("Choose an existing page.");
             var result = new PdfImageDpiReport { Page = page + 1, Complete = true, Images = new List<PdfImagePlacement>() };
+            PdfImageDpi scan = null;
+            int allowance = Math.Min(budget, PageByteLimit);
             try
             {
                 var reference = pdf.Pages[page];
@@ -63,10 +123,11 @@ namespace Pagivault.Windows
                 if (contents == null || contents.Kind == "null" || contents.Items != null && contents.Items.Count == 0) return result;
                 var bytes = pdf.PageContentBytes(page);
                 if (bytes == null) throw new InvalidDataException("The page contents exceed the image inspection scope.");
-                var scan = new PdfImageDpi(pdf, result, units / 72d);
+                scan = new PdfImageDpi(pdf, result, units / 72d, allowance, imageLimit);
                 scan.Scan(bytes, pdf.InheritedPageResources(page), PdfTransform.Identity, DocumentAnalysis.ObjectLabel(reference));
             }
             catch (InvalidDataException error) { result.Complete = false; result.Notice = error.Message; }
+            finally { if (scan != null) budget -= allowance - Math.Max(0, scan.remaining); }
             return result;
         }
 
@@ -96,7 +157,7 @@ namespace Pagivault.Windows
                         if (operands.Count != 0 || stack.Count == 0) throw Invalid();
                         transform = stack.Pop();
                         break;
-                    case "cm": transform = transform.Then(Matrix(operands)); break;
+                    case "cm": transform = transform.Then(PdfTransform.Read(operands)); break;
                     case "BI":
                         if (operands.Count != 0) throw Invalid();
                         Add(lexer.ReadInlineImage(pdf, resources), transform, "Inline image", scope, token.Start);
@@ -123,7 +184,7 @@ namespace Pagivault.Windows
             if (!ClassicPdf.Named(node.Get("Subtype"), "Form") || node.Get("Ref") != null || forms.Count == 16 || !forms.Add(label))
                 throw Invalid();
             var matrix = pdf.Dereference(node.Get("Matrix"));
-            if (matrix != null) transform = transform.Then(Matrix(matrix.Items));
+            if (matrix != null) transform = transform.Then(PdfTransform.Read(matrix.Items));
             var inner = pdf.Dereference(node.Get("Resources")) ?? resources;
             var bytes = pdf.DecodedStream(reference, Math.Min(remaining, 1024 * 1024));
             Scan(bytes, inner, transform, label);
@@ -137,19 +198,12 @@ namespace Pagivault.Windows
             int width = w == null ? 0 : w.Integer(), height = h == null ? 0 : h.Integer();
             double x = Math.Sqrt(transform.A * transform.A + transform.B * transform.B) * inchesPerUnit;
             double y = Math.Sqrt(transform.C * transform.C + transform.D * transform.D) * inchesPerUnit;
-            double determinant = transform.A * transform.D - transform.B * transform.C;
-            if (report.Images.Count >= 512 || width <= 0 || height <= 0 ||
-                !(x > 0 && x < 1e12 && y > 0 && y < 1e12) || determinant == 0 || double.IsInfinity(determinant) || double.IsNaN(determinant) ||
+            if (report.Images.Count >= imageLimit) throw new InvalidDataException("The image placement limit was reached on this page.");
+            if (width <= 0 || height <= 0 ||
+                !(x > 0 && x < 1e12 && y > 0 && y < 1e12) || !transform.Invertible ||
                 double.IsInfinity(width / x) || double.IsInfinity(height / y)) throw Invalid();
             report.Images.Add(new PdfImagePlacement { Image = label, Scope = scope, Offset = offset, Width = width, Height = height,
                 WidthInches = x, HeightInches = y, DpiX = width / x, DpiY = height / y });
-        }
-
-        private static PdfTransform Matrix(IList<PdfValue> values)
-        {
-            if (values == null || values.Count != 6) throw Invalid();
-            return new PdfTransform { A = values[0].Real(), B = values[1].Real(), C = values[2].Real(),
-                D = values[3].Real(), X = values[4].Real(), Y = values[5].Real() };
         }
 
         private static InvalidDataException Invalid()

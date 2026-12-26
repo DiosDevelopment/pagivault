@@ -34,9 +34,16 @@ namespace Pagivault.Windows
         {
             internal Transform Canvas;
             internal TextEditFont Font;
+            internal bool ExternalGraphics;
             internal double Size, Leading, Horizontal, CharacterSpacing, WordSpacing, Rise, Rendering;
             internal bool Supported { get { return CharacterSpacing == 0 && WordSpacing == 0 && Rise == 0 &&
                 Rendering == 0 && Horizontal >= 10 && Horizontal <= 1000; } }
+        }
+
+        internal sealed class FormPlacement
+        {
+            internal PdfValue Name;
+            internal Transform Canvas;
         }
 
         private readonly ClassicPdf source;
@@ -44,16 +51,28 @@ namespace Pagivault.Windows
         private readonly List<Line> lines = new List<Line>();
         private readonly byte[] content;
         private readonly bool planTags;
+        private readonly bool mapMarked;
+        private readonly Dictionary<int, int> markedPaint = new Dictionary<int, int>();
+        private readonly HashSet<int> repeatedMarks = new HashSet<int>();
+        private readonly HashSet<int> vectorOffsets = new HashSet<int>();
+        private readonly MarkedContentAudit.Scope scope;
+        private readonly RectangleF? formClip;
+        internal readonly Dictionary<int, FormPlacement> FormPlacements = new Dictionary<int, FormPlacement>();
         private double leftEdge, bottomEdge;
         private int pageTurn;
         private readonly List<TagPaint> figures = new List<TagPaint>();
         private bool foreignMarks;
 
-        internal PageTextEditor(ClassicPdf source, int page, bool planTags = false)
+        internal PageTextEditor(ClassicPdf source, int page, MarkedContentAudit.Scope scope = null,
+            Transform? formTransform = null, RectangleF? formClip = null, bool mapMarked = false)
         {
             this.source = source;
             this.page = page;
-            this.planTags = planTags;
+            this.scope = scope;
+            this.formClip = formClip;
+            this.mapMarked = mapMarked;
+            planTags = scope != null;
+            bool positioned = planTags || mapMarked;
             if (page < 0 || page >= source.Pages.Count) throw new InvalidDataException("Choose an existing PDF page.");
             try
             {
@@ -61,7 +80,7 @@ namespace Pagivault.Windows
                 PdfValue media = null, crop = null, resources = null, turn = null;
                 for (var node = dictionary; node != null; node = source.Dereference(node.Get("Parent")))
                 {
-                    if (!planTags && node.Get("UserUnit") != null) return;
+                    if (!positioned && node.Get("UserUnit") != null) return;
                     if (turn == null) turn = source.Dereference(node.Get("Rotate"));
                     if (crop == null) crop = source.Dereference(node.Get("CropBox"));
                     if (media == null) media = source.Dereference(node.Get("MediaBox"));
@@ -70,27 +89,47 @@ namespace Pagivault.Windows
                 if (media == null || media.Items == null || media.Items.Count != 4) return;
                 var box = media.Items.Select(item => item.Real()).ToArray();
                 pageTurn = turn == null ? 0 : (turn.Integer() % 360 + 360) % 360;
-                if (pageTurn % 90 != 0 || (!planTags && (pageTurn != 0 || box[0] != 0 || box[1] != 0))) return;
+                if (pageTurn % 90 != 0 || (!positioned && (pageTurn != 0 || box[0] != 0 || box[1] != 0))) return;
                 if (crop != null)
                 {
                     if (crop.Items == null || crop.Items.Count != 4) return;
                     var clip = crop.Items.Select(item => item.Real()).ToArray();
-                    if (!planTags && !clip.SequenceEqual(box)) return;
+                    if (!positioned && !clip.SequenceEqual(box)) return;
                     for (int i = 0; i < 4; i++) box[i] = i < 2 ? Math.Max(box[i], clip[i]) : Math.Min(box[i], clip[i]);
                 }
                 leftEdge = box[0]; bottomEdge = box[1];
                 double width = box[2] - leftEdge, height = box[3] - bottomEdge;
                 if (!(width > 0 && width <= 14400 && height > 0 && height <= 14400)) return;
+                if (planTags) resources = scope.Resources;
                 var fonts = resources == null ? null : source.Dereference(resources.Get("Font"));
-                if (!planTags && (fonts == null || fonts.Entries == null)) return;
-                content = source.PageContentBytes(page);
-                if (content != null) Scan(fonts, width, height, resources);
+                if (!positioned && (fonts == null || fonts.Entries == null)) return;
+                content = planTags ? scope.Content : source.PageContentBytes(page);
+                if (content != null) Scan(fonts, width, height, resources, formTransform ?? Transform.Identity);
             }
             catch (InvalidDataException) { lines.Clear(); figures.Clear(); foreignMarks = true; }
         }
 
-        internal byte[] TagContent { get { return content; } }
         internal bool HasForeignMarks { get { return foreignMarks; } }
+        internal Dictionary<int, RectangleF> MarkedBounds()
+        {
+            var geometry = new Dictionary<int, RectangleF>();
+            foreach (var block in TagItems)
+                foreach (int offset in block.Offsets) geometry[offset] = block.Bounds;
+            var result = new Dictionary<int, RectangleF>();
+            foreach (var group in markedPaint.Where(pair => !repeatedMarks.Contains(pair.Value)).GroupBy(pair => pair.Value))
+            {
+                if (!group.All(pair => geometry.ContainsKey(pair.Key))) continue;
+                result.Add(group.Key, group.Select(pair => geometry[pair.Key]).Aggregate(RectangleF.Union));
+            }
+            return result;
+        }
+
+        internal bool HasSingleVectorMark(int mcid)
+        {
+            if (foreignMarks || repeatedMarks.Contains(mcid)) return false;
+            var offsets = markedPaint.Where(pair => pair.Value == mcid).Select(pair => pair.Key).Take(2).ToArray();
+            return offsets.Length == 1 && vectorOffsets.Contains(offsets[0]);
+        }
         internal IEnumerable<TagPaint> TagItems
         {
             get
@@ -158,31 +197,38 @@ namespace Pagivault.Windows
             return reference;
         }
 
-        private void Scan(PdfValue fonts, double width, double height, PdfValue resources)
+        private void Scan(PdfValue fonts, double width, double height, PdfValue resources, Transform initial)
         {
-            var xobjects = planTags && resources != null ? source.Dereference(resources.Get("XObject")) : null;
+            var xobjects = (planTags || mapMarked) && resources != null ? source.Dereference(resources.Get("XObject")) : null;
             var blocked = new HashSet<int>(PdfEdits.Flatten(source.Tags).Where(tag => tag.Page == page &&
                 tag.Dictionary.Get("ActualText") != null && tag.Mcid >= 0).Select(tag => tag.Mcid));
             var syntax = new PdfSyntax(content, 0, content.Length);
             var operands = new List<PdfValue>();
             var graphics = new Stack<TextState>();
             var marked = new Stack<bool>();
+            var markers = new Stack<int>();
+            var seenMarkers = new HashSet<int>();
             var knownFonts = new Dictionary<string, TextEditFont>();
-            var state = new TextState { Canvas = Transform.Identity, Horizontal = 100 };
+            var state = new TextState { Canvas = initial, Horizontal = 100 };
             var matrix = Transform.Identity;
             Line line = null;
             int id = 0;
             bool eligible = false, independent = false, styleChanged = false;
+            bool cursorKnown = true;
             double advance = 0;
+            Action<int> capture = offset =>
+            {
+                if (mapMarked && markers.Count != 0 && markers.Peek() >= 0) markedPaint.Add(offset, markers.Peek());
+            };
             Action finish = () =>
             {
-                if (line != null && eligible && lines.Count < (planTags ? 600 : 160) && line.Parts.Count > 0 &&
+                if (line != null && eligible && lines.Count < (planTags || mapMarked ? 600 : 160) && line.Parts.Count > 0 &&
                     !string.IsNullOrWhiteSpace(line.Text.ToString())) AddIfOnPage(line, width, height);
             };
             Action begin = () =>
             {
                 if (line == null || line.Parts.Count != 0 || !eligible) line = new Line { Id = ++id };
-                eligible = marked.Count == 0 || !marked.Peek();
+                eligible = mapMarked ? markers.Count != 0 && markers.Peek() >= 0 : marked.Count == 0 || !marked.Peek();
                 styleChanged = false;
             };
             Action<double, double> move = (x, y) =>
@@ -198,6 +244,7 @@ namespace Pagivault.Windows
                 shift.Y = y;
                 matrix = matrix.Then(shift);
                 advance = 0;
+                cursorKnown = true;
                 independent = true;
             };
             while (syntax.Skip())
@@ -215,32 +262,60 @@ namespace Pagivault.Windows
                     case "BI":
                         if (line != null || operands.Count != 0) throw Invalid();
                         syntax.ReadInlineImage(source, resources);
-                        if (planTags && marked.Count == 0)
+                        capture(value.Start);
+                        if ((planTags && marked.Count == 0) || (mapMarked && markedPaint.ContainsKey(value.Start) && !state.ExternalGraphics))
                             AddTagFigure(state.Canvas, width, height, value.Start, value.Start, syntax.Position);
                         break;
                     case "ID": case "EI": throw Invalid();
                     case "q": if (graphics.Count >= 48 || line != null) throw Invalid(); graphics.Push(state); break;
                     case "Q": if (graphics.Count == 0 || line != null) throw Invalid(); state = graphics.Pop(); break;
-                    case "cm": if (line != null) throw Invalid(); state.Canvas = state.Canvas.Then(Matrix(operands)); break;
+                    case "cm": if (line != null) throw Invalid(); state.Canvas = state.Canvas.Then(Transform.Read(operands)); break;
                     case "BMC": case "BDC":
                         if (marked.Count >= 48 || operands.Count != (op == "BMC" ? 1 : 2)) throw Invalid();
                         var property = op == "BDC" ? operands[1] : null;
+                        if (mapMarked && property != null && property.Kind == "name" && resources != null)
+                        {
+                            var properties = source.Dereference(resources.Get("Properties"));
+                            property = properties == null ? property : source.Dereference(properties.Get(property.Text)) ?? property;
+                        }
                         var mcid = property == null ? null : property.Get("MCID");
+                        if (mapMarked && line != null) finish();
                         marked.Push((marked.Count > 0 && marked.Peek()) || operands[0].IsName("Artifact") ||
                             (property != null && (property.Entries == null || property.Get("ActualText") != null)) ||
                             (mcid != null && blocked.Contains(mcid.Integer())));
                         if (planTags && !operands[0].IsName("Artifact")) foreignMarks = true;
-                        if (line != null) eligible = false;
+                        if (mapMarked)
+                        {
+                            int marker = mcid == null ? -1 : mcid.Integer();
+                            if (marker >= 0 && !seenMarkers.Add(marker)) repeatedMarks.Add(marker);
+                            if (marked.Peek() || (marker >= 0 && markers.Count != 0 && markers.Peek() >= 0))
+                            {
+                                if (marker >= 0) repeatedMarks.Add(marker);
+                                if (markers.Count != 0 && markers.Peek() >= 0) repeatedMarks.Add(markers.Peek());
+                                marker = -1;
+                            }
+                            else if (marker < 0 && markers.Count != 0) marker = markers.Peek();
+                            markers.Push(marker);
+                            if (line != null) { line = new Line { Id = ++id }; begin(); }
+                        }
+                        else if (line != null) eligible = false;
                         break;
                     case "EMC":
                         if (marked.Count == 0) throw Invalid();
+                        if (mapMarked && line != null) finish();
                         marked.Pop();
-                        if (line != null) eligible = false;
+                        if (mapMarked)
+                        {
+                            markers.Pop();
+                            if (line != null) { line = new Line { Id = ++id }; begin(); }
+                        }
+                        else if (line != null) eligible = false;
                         break;
                     case "BT":
                         if (line != null) throw Invalid();
                         begin();
                         matrix = Transform.Identity; advance = 0; independent = true;
+                        cursorKnown = true;
                         break;
                     case "ET":
                         if (line == null) throw Invalid();
@@ -263,7 +338,8 @@ namespace Pagivault.Windows
                     case "Tm":
                         if (line == null) throw Invalid();
                         finish(); begin();
-                        matrix = Matrix(operands); advance = 0; independent = true;
+                        matrix = Transform.Read(operands); advance = 0; independent = true;
+                        cursorKnown = true;
                         break;
                     case "Td": case "TD":
                         if (operands.Count != 2) throw Invalid();
@@ -289,6 +365,7 @@ namespace Pagivault.Windows
                         if (op != "TL" && line != null && line.Parts.Count != 0) styleChanged = true;
                         break;
                     case "'": case "\"": case "Tj": case "TJ":
+                        capture(value.Start);
                         if (line == null) throw Invalid();
                         if (op == "'" || op == "\"") move(0, -state.Leading);
                         if (op == "\"")
@@ -300,7 +377,8 @@ namespace Pagivault.Windows
                         else if (operands.Count != 1) throw Invalid();
                         var origin = state.Canvas.Then(matrix);
                         origin.A *= state.Horizontal / 100;
-                        bool supported = state.Supported && state.Font != null && state.Size >= 2 && state.Size <= 180 &&
+                        bool supported = (!mapMarked || (cursorKnown && !state.ExternalGraphics)) &&
+                            state.Supported && state.Font != null && state.Size >= 2 && state.Size <= 180 &&
                             Math.Abs(origin.B) < 0.00001 && Math.Abs(origin.C) < 0.00001 && origin.A > 0 && origin.D > 0;
                         var piece = operands[operands.Count - 1];
                         bool accepted = eligible && supported && !styleChanged &&
@@ -312,7 +390,7 @@ namespace Pagivault.Windows
                             accepted = eligible && supported &&
                                 AddPart(line, state.Font, state.Size, origin, piece, op == "TJ", ref advance);
                         }
-                        if (accepted && planTags)
+                        if (accepted && (planTags || mapMarked))
                         {
                             var part = line.Parts[line.Parts.Count - 1];
                             part.Start = operands[0].Start;
@@ -320,21 +398,46 @@ namespace Pagivault.Windows
                             part.End = value.End;
                         }
                         eligible = accepted;
+                        cursorKnown = accepted;
                         independent = false;
                         break;
                     case "Do":
+                        capture(value.Start);
                         if (line != null) { eligible = false; independent = false; }
-                        else if (planTags && marked.Count == 0 && xobjects != null && operands.Count == 1 && operands[0].Kind == "name")
+                        else if (mapMarked && markedPaint.ContainsKey(value.Start) && !state.ExternalGraphics &&
+                            xobjects != null && operands.Count == 1 && operands[0].Kind == "name")
                         {
                             var image = source.Dereference(xobjects.Get(operands[0].Text));
-                            if (image != null && ClassicPdf.Named(image.Get("Subtype"), "Image"))
+                            if (image != null && image.Get("OC") == null && ClassicPdf.Named(image.Get("Subtype"), "Image"))
                                 AddTagFigure(state.Canvas, width, height, operands[0].Start, value.Start, value.End);
                         }
+                        else if (planTags && marked.Count == 0 && xobjects != null && operands.Count == 1 && operands[0].Kind == "name")
+                        {
+                            Transform box;
+                            var xobject = source.Dereference(xobjects.Get(operands[0].Text));
+                            if (scope.FigureForms.TryGetValue(value.Start, out box))
+                                AddTagFigure(state.Canvas.Then(box), width, height, operands[0].Start, value.Start, value.End, formFigure: true);
+                            else if (xobject != null && ClassicPdf.Named(xobject.Get("Subtype"), "Image"))
+                                AddTagFigure(state.Canvas, width, height, operands[0].Start, value.Start, value.End);
+                            else if (scope.FormSites.ContainsKey(value.Start) && !state.ExternalGraphics && state.Supported &&
+                                state.Horizontal == 100 && state.Leading == 0)
+                                FormPlacements.Add(value.Start, new FormPlacement { Name = operands[0], Canvas = state.Canvas });
+                        }
+                        break;
+                    case "gs": case "W": case "W*":
+                        state.ExternalGraphics = true;
+                        if (formClip.HasValue) foreignMarks = true;
+                        if (line != null) { eligible = false; independent = false; }
                         break;
                     case "g": case "rg": case "k": case "G": case "RG": case "K":
                         if (line != null && line.Parts.Count != 0) styleChanged = true;
                         break;
                     default:
+                        if (mapMarked && VectorPaint.Contains(op))
+                        {
+                            capture(value.Start);
+                            vectorOffsets.Add(value.Start);
+                        }
                         if (line != null) { eligible = false; independent = false; }
                         break;
                 }
@@ -342,6 +445,8 @@ namespace Pagivault.Windows
             }
             if (line != null || graphics.Count != 0 || marked.Count != 0 || operands.Count != 0) throw Invalid();
         }
+
+        private static readonly HashSet<string> VectorPaint = new HashSet<string> { "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "sh" };
 
         private static bool AddPart(Line line, TextEditFont font, double size, Transform origin, PdfValue operand, bool array, ref double advance)
         {
@@ -388,6 +493,12 @@ namespace Pagivault.Windows
 
         private void AddIfOnPage(Line line, double width, double height)
         {
+            if (formClip.HasValue)
+            {
+                var clip = formClip.Value;
+                if (line.FirstX < clip.Left || line.EndX > clip.Right ||
+                    line.Baseline - line.Height * .25 < clip.Top || line.Baseline + line.Height > clip.Bottom) return;
+            }
             double x = line.FirstX - leftEdge, end = line.EndX - leftEdge, y = line.Baseline - bottomEdge;
             double left = Math.Max(0, x - line.Height * 0.13), right = Math.Min(width, end + line.Height * 0.15);
             double top = Math.Max(0, height - y - line.Height * 1.02), bottom = Math.Min(height, height - y + line.Height * 0.32);
@@ -408,23 +519,23 @@ namespace Pagivault.Windows
             }
         }
 
-        private void AddTagFigure(Transform matrix, double width, double height, int start, int paint, int end)
+        private void AddTagFigure(Transform matrix, double width, double height, int start, int paint, int end, bool formFigure = false)
         {
             if (figures.Count >= 200) return;
             var xs = new[] { matrix.X, matrix.X + matrix.A, matrix.X + matrix.C, matrix.X + matrix.A + matrix.C };
             var ys = new[] { matrix.Y, matrix.Y + matrix.B, matrix.Y + matrix.D, matrix.Y + matrix.B + matrix.D };
-            double left = Math.Max(0, xs.Min() - leftEdge), right = Math.Min(width, xs.Max() - leftEdge);
-            double top = Math.Max(0, height - ys.Max() + bottomEdge), bottom = Math.Min(height, height - ys.Min() + bottomEdge);
+            double x1 = xs.Min(), x2 = xs.Max(), y1 = ys.Min(), y2 = ys.Max();
+            if (formClip.HasValue)
+            {
+                var clip = formClip.Value;
+                x1 = Math.Max(x1, clip.Left); x2 = Math.Min(x2, clip.Right);
+                y1 = Math.Max(y1, clip.Top); y2 = Math.Min(y2, clip.Bottom);
+            }
+            double left = Math.Max(0, x1 - leftEdge), right = Math.Min(width, x2 - leftEdge);
+            double top = Math.Max(0, height - y2 + bottomEdge), bottom = Math.Min(height, height - y1 + bottomEdge);
             if (right > left && bottom > top)
                 figures.Add(new TagPaint { Bounds = ViewBounds(left, top, right, bottom, width, height),
-                    Start = start, End = end, Offsets = new[] { paint }, Image = true });
-        }
-
-        private static Transform Matrix(IList<PdfValue> values)
-        {
-            if (values.Count != 6) throw Invalid();
-            return new Transform { A = values[0].Real(), B = values[1].Real(), C = values[2].Real(),
-                D = values[3].Real(), X = values[4].Real(), Y = values[5].Real() };
+                    Start = start, End = end, Offsets = new[] { paint }, Image = true, FormFigure = formFigure });
         }
 
         private static InvalidDataException Invalid() { return new InvalidDataException("Unsupported page text operators."); }

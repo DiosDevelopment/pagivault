@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.2
+
+- Added a document-wide effective image DPI inventory with per-page results and notices for incomplete coverage. The page inspector remains available.
+- Added rendered reading-order review for existing tagged PDFs, including undoable sibling drag moves. Automatic-tag review now supports rendered proposal regions, scoped Form text, and edits to order and selected roles before approval.
+
 ## 1.3.1
 
 - Added image resolution inspection for TIFF, JPEG, PNG, BMP, and GIF, including per-frame TIFF metadata and an unspecified result when physical DPI is absent.

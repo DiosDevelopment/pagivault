@@ -35,6 +35,12 @@ namespace Pagivault.Windows
             await TestStandardFontText(output);
             await TestAutoTags(output);
             await TestInlineImages(output);
+            await TestImageFormTags(output);
+            await TestNativeFormTags(output);
+            await TestAutoTagOrder(output);
+            await TestAutoTagRoles(output);
+            await TestAutoTagGeometry(output);
+            await TestTaggedPageOrder(output);
             await TestPublicationTools(output);
             await TestViewingFallback(output);
             Console.WriteLine("Standalone checks passed: classic and compressed PDF workflows, page markup, five export formats, reporting, local classification, and EOF repair.");
@@ -320,6 +326,388 @@ namespace Pagivault.Windows
             }
         }
 
+        private static async Task TestImageFormTags(string output)
+        {
+            const string outer = " /Type /XObject /Subtype /Form /FormType 1 /BBox [-4 0 76 74] /Matrix [1 0 0 1 5 0]" +
+                " /Resources << /XObject << /Tile 7 0 R >> >>";
+            const string tile = " /Type /XObject /Subtype /Form /BBox [0 0 80 72] /Matrix [.8 0 0 .8 4 6]" +
+                " /Resources << /XObject << /Im 8 0 R >> /Font << /F1 9 0 R >> >>";
+            const string tilePaint = "q 56 0 0 48 5 4 cm /Im Do Q\n";
+            const string outerPaint = "q /Tile Do Q q 16 0 0 10 24 28 cm BI /W 2 /H 1 /CS /G /BPC 8 ID AB EI Q\n";
+            const string artifact = "/Artifact BMC q .35 0 0 .35 20 20 cm /Outer Do Q EMC\n";
+            const string firstPage = "BT /F1 14 Tf 1 0 0 1 30 272 Tm (Image Form report) Tj ET\n" +
+                "q 1 0 0 1 42 158 cm /Outer Do Q\n" +
+                "BT /F1 12 Tf 1 0 0 1 30 136 Tm (Separate caption) Tj ET\n" +
+                "q 0 .8 -.8 0 245 48 cm /Outer Do Q\n" + artifact;
+            var bytes = Feasibility.BuildClassic(new[] {
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] /Resources << /XObject << /Outer 6 0 R >> /Font << /F1 9 0 R >> >> >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>",
+                TestStream(firstPage),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 10 0 R >>",
+                MarkedStream(outerPaint, outer), MarkedStream(tilePaint, tile),
+                MarkedStream("00A0F060>\n", " /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray" +
+                    " /BitsPerComponent 8 /Filter /ASCIIHexDecode"),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                TestStream("q 1.1 0 0 1.1 35 62 cm /Outer Do Q\n"),
+                "<< /Title (Nested image Form regression) >>"
+            });
+            var source = new ClassicPdf(bytes);
+            var input = Path.Combine(output, "image-form-tags-source.pdf");
+            File.WriteAllBytes(input, bytes);
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(bytes, token);
+            var proposal = await document.PreviewAutoTags(token);
+            Require(proposal.CanApply && proposal.Pages[0].Blocks.Select(block => block.Role).SequenceEqual(new[] { "P", "Figure", "P", "Figure" }) &&
+                proposal.Pages[0].Notes.Any(note => note.Contains("single figure at its page placement")) &&
+                proposal.Pages[1].Blocks.Single().Role == "Figure", "Nested images did not produce one Figure for each unmarked Form placement in reading order.");
+
+            var target = Path.Combine(output, "image-form-tags-verified.pdf");
+            await document.SaveAutoTags(target, proposal.Approval, token);
+            var saved = ClassicPdf.ReadFile(target);
+            var reopened = new ClassicPdf(saved);
+            Require(File.ReadAllBytes(input).SequenceEqual(bytes) && saved.Take(bytes.Length).SequenceEqual(bytes) &&
+                PdfSyntax.Bytes.GetString(reopened.PageContentBytes(0)).Contains(artifact) &&
+                new[] { 6, 7, 8 }.All(id => source.DecodedStream(ClassicPdf.Reference(id, 0), 4096)
+                    .SequenceEqual(reopened.DecodedStream(ClassicPdf.Reference(id, 0), 4096))),
+                "Form tagging changed the source, an artifact or a shared resource stream.");
+            var first = reopened.Tags.Single().Children[0].Children;
+            var second = reopened.Tags.Single().Children[1].Children.Single();
+            Require(first.Select(tag => tag.Role).SequenceEqual(new[] { "P", "Figure", "P", "Figure" }) &&
+                first[1].Mcid != first[3].Mcid && second.Role == "Figure" && second.Page == 1 &&
+                MarkedText.ReadForExport(reopened, 0)[first[2].Mcid] == "Separate caption" &&
+                Enumerable.Range(0, 2).All(page => reopened.InspectParentTree(page).Associations.All(slot => slot.Status == "matched") &&
+                    MarkedContentAudit.Inspect(reopened, page).Findings.Length == 0),
+                "The reopened Figure placements lost reading order, paint coverage or exact page ownership.");
+
+            var rejected = new[] {
+                MarkedStream(tilePaint + "BT /F1 12 Tf 4 1 Td (Text clips at the boundary) Tj ET\n", tile),
+                MarkedStream(tilePaint + "0 0 20 20 re f\n", tile),
+                MarkedStream(tilePaint + "/Artifact BMC /Im Do EMC\n", tile),
+                MarkedStream(tilePaint + "q\n", tile),
+                MarkedStream(tilePaint, tile.Replace("[0 0 80 72]", "[0 0 0 72]")),
+                MarkedStream(tilePaint, tile + " /Ref << /F (elsewhere.pdf) /Page 0 >>"),
+                MarkedStream(tilePaint + "/Cycle Do\n", tile.Replace("/Im 8 0 R", "/Im 8 0 R /Cycle 6 0 R"))
+            };
+            foreach (var variant in rejected)
+                Require(!new AutoTag(new ClassicPdf(source.Incremental(new Dictionary<int, string> { { 7, variant } }))).Report.CanApply,
+                    "Automatic tagging accepted a mixed, malformed or externally referenced Form.");
+            Console.WriteLine("Nested and reused image Forms passed preview, verified export and preservation checks.");
+        }
+
+        private static async Task TestNativeFormTags(string output)
+        {
+            const string outer = " /Type /XObject /Subtype /Form /BBox [0 0 210 108] " +
+                "/Resources << /XObject << /Inner 7 0 R >> /Font << /F1 9 0 R >> >>";
+            const string inner = " /Type /XObject /Subtype /Form /BBox [0 0 185 64] /Matrix [.9 0 0 .9 2 0]" +
+                " /Resources << /Font << /F1 9 0 R >> /XObject << /Im 8 0 R >> >>";
+            const string panel = "BT /F1 18 Tf 10 80 Td (Panel heading) Tj ET\nq 1 0 0 1 10 14 cm /Inner Do Q\n";
+            const string details = "BT /F1 11 Tf 8 46 Td (First Form line) Tj 0 -19 Td (Second Form line) Tj ET\n" +
+                "q 11 0 0 8 125 25 cm /Im Do Q\n";
+            const string artifact = "/Artifact BMC q .4 0 0 .4 20 16 cm /Panel Do Q EMC\n";
+            const string firstPage = "BT /F1 12 Tf 30 403 Td (Page introduction) Tj ET\n" +
+                "q 1 0 0 1 36 250 cm /Panel Do Q\n" +
+                "BT /F1 12 Tf 35 226 Td (Between panels) Tj ET\n" +
+                "q .9 0 0 .9 55 101 cm /Panel Do Q\n" + artifact;
+            var bytes = Feasibility.BuildClassic(new[] {
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] /Resources << /XObject << /Panel 6 0 R >> /Font << /F1 9 0 R >> >> >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 340 440] /Contents 4 0 R >>", TestStream(firstPage),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 340 440] /Contents 10 0 R >>",
+                MarkedStream(panel, outer), MarkedStream(details, inner),
+                MarkedStream("0080AA22>\n", " /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray" +
+                    " /BitsPerComponent 8 /Filter /ASCIIHexDecode"),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                TestStream("q 1.1 0 0 1.1 35 230 cm /Panel Do Q\n"), "<< /Title (Native Form tagging regression) >>"
+            });
+            var source = new ClassicPdf(bytes);
+            var input = Path.Combine(output, "native-form-tags-source.pdf");
+            File.WriteAllBytes(input, bytes);
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(bytes, token);
+            var proposal = await document.PreviewAutoTags(token);
+            Require(proposal.CanApply && proposal.Pages.All(page => page.Notes.Any(note => note.Contains("text inside Form placements"))),
+                "Supported native text in nested Forms did not reach the proposal.");
+            var target = Path.Combine(output, "native-form-tags-verified.pdf");
+            await document.SaveAutoTags(target, proposal.Approval, token);
+            var saved = ClassicPdf.ReadFile(target);
+            var reopened = new ClassicPdf(saved);
+            Require(File.ReadAllBytes(input).SequenceEqual(bytes) && saved.Take(bytes.Length).SequenceEqual(bytes) &&
+                PdfSyntax.Bytes.GetString(reopened.PageContentBytes(0)).Contains(artifact) &&
+                new[] { 6, 7, 8 }.All(id => source.DecodedStream(ClassicPdf.Reference(id, 0), 4096)
+                    .SequenceEqual(reopened.DecodedStream(ClassicPdf.Reference(id, 0), 4096))),
+                "Native Form tagging changed the original source, Form definitions or an artifact invocation.");
+            var owners = Enumerable.Range(0, 2).Select(page => reopened.InspectFormOwners(page)).ToArray();
+            Require(owners[0].Forms.Length == 4 && owners[1].Forms.Length == 2 && owners.All(report => report.Complete) &&
+                owners.SelectMany(report => report.Forms).Select(form => form.ParentKey).Distinct().Count() == 6 &&
+                owners.SelectMany(report => report.Forms).All(form => form.InvocationSites == 1 &&
+                    form.Associations.All(slot => slot.ContentStatus == "sequence-present" && slot.OwnerStatus == "matched")) &&
+                reopened.InspectParentTree(0).Associations.Length == 2 && reopened.InspectParentTree(1).ParentKey == null,
+                "Each Form placement must have its own reachable stream-local parent array.");
+            var blocks = DocumentExport.Extract(reopened, -1);
+            Require(blocks.Select(block => block.Text).SequenceEqual(new[] { "Page introduction", "Panel heading", "First Form line",
+                "Second Form line", "Between panels", "Panel heading", "First Form line", "Second Form line", "Panel heading",
+                "First Form line", "Second Form line" }), "Export lost native Form text, duplicates, or interleaved reading order.");
+            var broken = source.Incremental(new Dictionary<int, string> { { 7, MarkedStream(details + "0 0 5 5 re f\n", inner) } });
+            Require(!new AutoTag(new ClassicPdf(broken)).Report.CanApply, "Unsupported paint in native Forms did not block publication.");
+            Console.WriteLine("Native Form tagging passed nested and reused placement ownership, preserved artifacts, and tagged text export.");
+        }
+
+        private static async Task TestAutoTagOrder(string output)
+        {
+            var path = Path.Combine(output, "auto-tag-source.pdf");
+            var bytes = ClassicPdf.ReadFile(path);
+            var cancellation = CancellationToken.None;
+            var document = await SandboxDocument.Open(bytes, cancellation);
+            var original = await document.PreviewAutoTags(cancellation);
+            var page = original.Pages[0];
+            var paragraph = page.Blocks[1];
+            var groups = new[] {
+                new AutoTagSiblingOrder { Parent = page.OrderParent, Children = page.Blocks.Reverse().Select(block => block.OrderId).ToArray() },
+                new AutoTagSiblingOrder { Parent = paragraph.OrderId, Children = paragraph.Children.Reverse().Select(block => block.OrderId).ToArray() }
+            };
+            var edit = new AutoTagReviewPlan { Basis = original.OrderBasis, Groups = groups };
+            var reviewed = await document.PreviewAutoTags(cancellation, edit);
+            Require(reviewed.Approval != original.Approval && reviewed.OrderBasis == original.OrderBasis &&
+                reviewed.Pages[0].Blocks.Select(block => block.OrderId).SequenceEqual(groups[0].Children) &&
+                reviewed.Pages[0].Blocks.Single(block => block.OrderId == paragraph.OrderId).Children.Select(block => block.OrderId)
+                    .SequenceEqual(groups[1].Children) &&
+                reviewed.Pages[1].Blocks.Select(block => block.OrderId).SequenceEqual(original.Pages[1].Blocks.Select(block => block.OrderId)),
+                "Reviewed order lost an edited group, changed an unrelated page, or reused the initial approval.");
+            var equivalent = new AutoTagReviewPlan { Basis = edit.Basis, Groups = groups.Reverse().ToArray() };
+            Require((await document.PreviewAutoTags(cancellation, equivalent)).Approval == reviewed.Approval,
+                "Equivalent sibling edits produced different approvals based on group ordering.");
+
+            var failed = Path.Combine(output, "auto-tag-order-refused.pdf");
+            try { await document.SaveAutoTags(failed, original.Approval, cancellation, edit); }
+            catch (InvalidDataException error) { Require(error.Message.Contains("reading order"), "Unexpected order approval failure."); }
+            Require(!File.Exists(failed), "The initial approval was allowed to publish an edited order.");
+            try { await document.SaveAutoTags(failed, reviewed.Approval, cancellation); }
+            catch (InvalidDataException error) { Require(error.Message.Contains("reading order"), "Unexpected omitted-plan failure."); }
+            Require(!File.Exists(failed), "The edited approval was allowed to publish the original order.");
+
+            var invalid = new[] {
+                new AutoTagReviewPlan { Basis = "older proposal", Groups = groups },
+                new AutoTagReviewPlan { Basis = edit.Basis, Groups = new[] { groups[0], groups[0] } },
+                new AutoTagReviewPlan { Basis = edit.Basis, Groups = new[] {
+                    new AutoTagSiblingOrder { Parent = paragraph.OrderId, Children = new[] { groups[1].Children[0], groups[1].Children[0] } } } },
+                new AutoTagReviewPlan { Basis = edit.Basis, Groups = new[] {
+                    new AutoTagSiblingOrder { Parent = paragraph.OrderId, Children = new[] { groups[1].Children[0], reviewed.Pages[1].Blocks[0].OrderId } } } },
+                new AutoTagReviewPlan { Basis = edit.Basis, Groups = new[] {
+                    new AutoTagSiblingOrder { Parent = paragraph.OrderId, Children = new[] { groups[1].Children[0] } } } }
+            };
+            foreach (var malformed in invalid)
+            {
+                try { await document.PreviewAutoTags(cancellation, malformed); }
+                catch (InvalidDataException) { continue; }
+                throw new InvalidDataException("A stale, repeated, missing or foreign sibling was accepted.");
+            }
+
+            var adjusted = Path.Combine(output, "auto-tag-adjusted-order.pdf");
+            await document.SaveAutoTags(adjusted, reviewed.Approval, cancellation, equivalent);
+            var tagged = ClassicPdf.ReadFile(adjusted);
+            var reopened = new ClassicPdf(tagged);
+            Require(reopened.Tags.Single().Children[0].Children.Select(tag => tag.Role).SequenceEqual(reviewed.Pages[0].Blocks.Select(block => block.Role)) &&
+                DocumentExport.Extract(reopened, 0).Select(block => block.Text).SequenceEqual(ProposalText(reviewed.Pages[0].Blocks)) &&
+                File.ReadAllBytes(path).SequenceEqual(bytes) && tagged.Take(bytes.Length).SequenceEqual(bytes) && document.Count == 0,
+                "The reordered tree, nested text, or unchanged source did not survive the verified copy.");
+
+            var nativePath = Path.Combine(output, "native-form-tags-source.pdf");
+            var native = await SandboxDocument.Open(ClassicPdf.ReadFile(nativePath), cancellation);
+            var nativeReview = await native.PreviewAutoTags(cancellation);
+            var nativePage = nativeReview.Pages[0];
+            var nativeEdit = new AutoTagReviewPlan { Basis = nativeReview.OrderBasis, Groups = new[] { new AutoTagSiblingOrder {
+                Parent = nativePage.OrderParent, Children = nativePage.Blocks.Reverse().Select(block => block.OrderId).ToArray() } } };
+            var nativeAdjusted = await native.PreviewAutoTags(cancellation, nativeEdit);
+            var nativeTarget = Path.Combine(output, "native-form-adjusted-order.pdf");
+            await native.SaveAutoTags(nativeTarget, nativeAdjusted.Approval, cancellation, nativeEdit);
+            var nativeCopy = new ClassicPdf(ClassicPdf.ReadFile(nativeTarget));
+            Require(DocumentExport.Extract(nativeCopy, 0).Select(block => block.Text).SequenceEqual(ProposalText(nativeAdjusted.Pages[0].Blocks)) &&
+                nativeCopy.InspectFormOwners(0).Forms.All(form => form.Associations.All(slot => slot.OwnerStatus == "matched")),
+                "Reordering Form placements changed their scoped owners or lost logical text order.");
+            Console.WriteLine("Reviewed reading order passed page and nested permutations, distinct approval, stale-plan refusal and Form text export.");
+        }
+
+        private static IEnumerable<string> ProposalText(IEnumerable<AutoTagBlock> blocks)
+        {
+            foreach (var block in blocks)
+            {
+                if (block.Text != null) yield return block.Text;
+                foreach (var text in ProposalText(block.Children)) yield return text;
+            }
+        }
+
+        private static async Task TestAutoTagRoles(string output)
+        {
+            var source = ClassicPdf.ReadFile(Path.Combine(output, "auto-tag-source.pdf"));
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(source, token);
+            var baseline = await document.PreviewAutoTags(token);
+            var page = baseline.Pages[0];
+            var heading = page.Blocks.Single(block => block.Role == "H1");
+            var paragraph = page.Blocks.Single(block => block.Role == "P" && block.Children.Length == 2);
+            var table = page.Blocks.Single(block => block.Role == "Table");
+            var figure = page.Blocks.Single(block => block.Role == "Figure");
+            var roles = new[] {
+                new AutoTagRoleChange { Id = heading.OrderId, Role = "H2" },
+                new AutoTagRoleChange { Id = paragraph.OrderId, Role = "H3" },
+                new AutoTagRoleChange { Id = table.Children[0].Children[0].OrderId, Role = "TH", Scope = "Column" },
+                new AutoTagRoleChange { Id = table.Children[0].Children[1].OrderId, Role = "TH", Scope = "Column" },
+                new AutoTagRoleChange { Id = table.Children[1].Children[0].OrderId, Role = "TH", Scope = "Row" },
+                new AutoTagRoleChange { Id = table.Children[2].Children[0].OrderId, Role = "TH", Scope = "Both" }
+            };
+            var review = new AutoTagReviewPlan { Basis = baseline.OrderBasis, Roles = roles, Groups = new[] {
+                new AutoTagSiblingOrder { Parent = paragraph.OrderId, Children = paragraph.Children.Reverse().Select(block => block.OrderId).ToArray() }
+            } };
+            var visible = await document.PreviewAutoTags(token, review);
+            Require(visible.Approval.StartsWith("tag-review-v1:", StringComparison.Ordinal) &&
+                visible.Pages[0].Blocks.Select(block => block.Role).SequenceEqual(new[] { "H2", "H3", "L", "Table", "Figure" }) &&
+                visible.Pages[0].Blocks[1].Children[0].Text == "The second line follows." &&
+                visible.Pages[0].Blocks[3].Children[1].Children[0].HeaderScope == "Row" &&
+                baseline.Pages[0].Blocks[3].Children[1].Children[0].Role == "TD",
+                "The combined preview omitted a selected role, scope or order.");
+            var invalid = new[] {
+                new[] { new AutoTagRoleChange { Id = figure.OrderId, Role = "P" } },
+                new[] { new AutoTagRoleChange { Id = table.Children[0].OrderId, Role = "TH", Scope = "Column" } },
+                new[] { new AutoTagRoleChange { Id = roles[2].Id, Role = "TH" } },
+                new[] { new AutoTagRoleChange { Id = roles[2].Id, Role = "TH", Scope = "Invalid" } },
+                new[] { new AutoTagRoleChange { Id = heading.OrderId, Role = "H2", Scope = "Row" } },
+                new[] { roles[0], roles[0] }
+            };
+            foreach (var changes in invalid)
+            {
+                try { await document.PreviewAutoTags(token, new AutoTagReviewPlan { Basis = baseline.OrderBasis, Roles = changes }); }
+                catch (InvalidDataException) { continue; }
+                throw new InvalidDataException("An invalid tag role or table scope was accepted.");
+            }
+
+            byte[] older = (byte[])source.Clone();
+            older[7] = (byte)'4';
+            var olderPreview = new AutoTag(new ClassicPdf(older));
+            Require(olderPreview.Report.CanApply && !olderPreview.Report.Pages[0].Blocks.Single(block => block.Role == "Table")
+                .Children[0].Children[0].AllowedRoles.Contains("TH"), "A PDF 1.4 table was offered a PDF 1.5 header attribute.");
+            var changed = new AutoTagReviewPlan { Basis = review.Basis, Groups = review.Groups, Roles = roles.Take(2).ToArray() };
+            string refused = Path.Combine(output, "auto-tag-roles-refused.pdf");
+            try { await document.SaveAutoTags(refused, visible.Approval, token, changed); }
+            catch (InvalidDataException error) { Require(error.Message.Contains("tag roles"), "Unexpected role approval refusal."); }
+            Require(!File.Exists(refused), "A changed set of roles was published with stale approval.");
+            string target = Path.Combine(output, "auto-tag-roles-verified.pdf");
+            await document.SaveAutoTags(target, visible.Approval, token, review);
+            var copy = ClassicPdf.ReadFile(target);
+            var pdf = new ClassicPdf(copy);
+            var tags = pdf.Tags.Single().Children[0].Children;
+            var cells = tags.Single(tag => tag.Role == "Table").Children.SelectMany(row => row.Children).ToArray();
+            var semantic = SemanticPreview.Build(pdf).Html;
+            Require(copy.Take(source.Length).SequenceEqual(source) && tags[0].Role == "H2" && tags[1].Role == "H3" &&
+                cells[0].Role == "TH" && DocumentAnalysis.HeaderScope(pdf, cells[0]) == "Column" &&
+                cells[2].Role == "TH" && DocumentAnalysis.HeaderScope(pdf, cells[2]) == "Row" &&
+                cells[4].Role == "TH" && DocumentAnalysis.HeaderScope(pdf, cells[4]) == "Both" &&
+                semantic.Contains("<h2>Quarterly notes</h2>") && semantic.Contains("<h3>") &&
+                semantic.Contains("scope=\"col\"") && semantic.Contains("scope=\"row\"") &&
+                pdf.InspectParentTree(0).Associations.All(slot => slot.Status == "matched"),
+                "Reviewed roles and header scopes failed to reopen or appear in semantic HTML.");
+            Console.WriteLine("Role review passed heading and header changes, combined order, stale approval and invalid-role refusal.");
+        }
+
+        private static async Task TestAutoTagGeometry(string output)
+        {
+            var parsed = new ClassicPdf(AutoTagFixture("q 60 0 0 36 50 120 cm /Im Do Q\n", ""));
+            var source = parsed.Incremental(new Dictionary<int, string> {
+                { 3, "<< /Type /Page /Parent 2 0 R /CropBox [20 40 280 340] /Rotate 90 /Contents [6 0 R 8 0 R] >>" }
+            });
+            var path = Path.Combine(output, "auto-tag-geometry.pdf");
+            File.WriteAllBytes(path, source);
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(source, token);
+            var proposal = await document.PreviewAutoTags(token);
+            var figure = proposal.Pages[0].Blocks.Single();
+            var box = figure.Bounds;
+            Require(proposal.CanApply && figure.Role == "Figure" && box != null &&
+                Math.Abs(box.X - 80f / 300) < .001 && Math.Abs(box.Y - 30f / 260) < .001 &&
+                Math.Abs(box.Width - 36f / 300) < .001 && Math.Abs(box.Height - 60f / 260) < .001 &&
+                proposal.Pages[1].Blocks.Length == 0, "Proposal bounds did not account for the page crop and rotation.");
+            using (var image = await document.RenderAutoTagPage(0, token))
+            {
+                Require(Math.Abs((double)image.Width / image.Height - 300d / 260d) < .02 &&
+                    image.Width <= 1440 && image.Height <= 1440, "Proposal raster used a different visible page or exceeded its budget.");
+                var pixel = image.GetPixel((int)((box.X + box.Width / 2) * image.Width), (int)((box.Y + box.Height / 2) * image.Height));
+                Require(Math.Abs(pixel.R - 0x25) < 8 && Math.Abs(pixel.G - 0x63) < 8 && Math.Abs(pixel.B - 0xa0) < 8,
+                    "Proposal geometry did not land on the actual rasterized figure.");
+            }
+            var text = await SandboxDocument.Open(ClassicPdf.ReadFile(Path.Combine(output, "auto-tag-source.pdf")), token);
+            var first = await text.PreviewAutoTags(token);
+            var table = first.Pages[0].Blocks.Single(block => block.Role == "Table");
+            var cells = table.Children.SelectMany(row => row.Children).Select(cell => cell.Bounds).ToArray();
+            Require(table.Bounds != null && cells.Length == 6 && cells.All(cell => cell != null) &&
+                Math.Abs(table.Bounds.X - cells.Min(cell => cell.X)) < .00001 &&
+                Math.Abs(table.Bounds.Y - cells.Min(cell => cell.Y)) < .00001 &&
+                Math.Abs(table.Bounds.X + table.Bounds.Width - cells.Max(cell => cell.X + cell.Width)) < .00001 &&
+                Math.Abs(table.Bounds.Y + table.Bounds.Height - cells.Max(cell => cell.Y + cell.Height)) < .00001,
+                "The inferred table region did not cover its detected cells.");
+            var adjusted = await text.PreviewAutoTags(token, new AutoTagReviewPlan { Basis = first.OrderBasis, Groups = new[] {
+                new AutoTagSiblingOrder { Parent = first.Pages[0].OrderParent, Children = first.Pages[0].Blocks.Reverse().Select(block => block.OrderId).ToArray() },
+                new AutoTagSiblingOrder { Parent = table.OrderId, Children = table.Children.Reverse().Select(row => row.OrderId).ToArray() }
+            } });
+            var updated = adjusted.Pages[0].Blocks.Single(block => block.OrderId == table.OrderId).Bounds;
+            Require(updated.X == table.Bounds.X && updated.Y == table.Bounds.Y &&
+                updated.Width == table.Bounds.Width && updated.Height == table.Bounds.Height,
+                "Logical order changes moved the source geometry.");
+            Console.WriteLine("Proposal geometry passed rendered crop and rotation, inferred table bounds, and stable reorder coordinates.");
+        }
+
+        private static async Task TestTaggedPageOrder(string output)
+        {
+            var original = ClassicPdf.ReadFile(Path.Combine(output, "auto-tag-verified.pdf"));
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(original, token);
+            var first = await document.ReadTaggedOrderPage(0, token);
+            byte[] raster;
+            using (first.Item2) raster = PdfEdits.RasterDigest(first.Item2);
+            var heading = first.Item1.Regions.Single(region => region.Text == "Quarterly notes");
+            var figure = first.Item1.Regions.Single(region => region.Role == "Figure");
+            Require(first.Item1.Page == 1 && heading.Bounds != null && figure.Bounds != null &&
+                heading.MoveParent != null && heading.MoveParent == figure.MoveParent &&
+                heading.Bounds.Y < figure.Bounds.Y && first.Item1.Regions.First().Number == heading.Number,
+                "Authored reading order did not map the page heading and image to their source positions.");
+            var second = await document.ReadTaggedOrderPage(1, token);
+            using (second.Item2)
+                Require(second.Item1.Page == 2 && second.Item1.Regions.Any(region => region.Bounds != null &&
+                    region.Text == "Right column line 1"), "Page two did not resolve its own tags and regions.");
+
+            await document.Apply(new WorkerEdit { Kind = "move-after", Number = heading.Number, Generation = heading.Generation,
+                TargetNumber = figure.Number, TargetGeneration = figure.Generation }, token);
+            var moved = await document.ReadTaggedOrderPage(0, token);
+            using (moved.Item2)
+            {
+                var last = moved.Item1.Regions.Last();
+                Require(last.Number == heading.Number, "Draft order did not move the heading after the figure.");
+                Require(last.Bounds != null && last.Bounds.X == heading.Bounds.X && last.Bounds.Y == heading.Bounds.Y &&
+                    last.Bounds.Width == heading.Bounds.Width && last.Bounds.Height == heading.Bounds.Height,
+                    "Draft order changed the heading's geometry.");
+                Require(PdfEdits.RasterDigest(moved.Item2).SequenceEqual(raster), "Draft order changed the rendered pixels.");
+            }
+            await document.ChangeHistory(false, token);
+            var undo = await document.ReadTaggedOrderPage(0, token);
+            using (undo.Item2) Require(undo.Item1.Regions.First().Number == heading.Number, "Undo did not restore the authored overlay order.");
+            await document.ChangeHistory(true, token);
+            var destination = Path.Combine(output, "tagged-page-reordered.pdf");
+            await document.Save(destination, token);
+            var copy = ClassicPdf.ReadFile(destination);
+            var reopened = new ClassicPdf(copy);
+            Require(copy.Take(original.Length).SequenceEqual(original) && TaggedPageOrder.Read(reopened, 0).Regions.Last().Number == heading.Number &&
+                reopened.InspectParentTree(0).Associations.All(slot => slot.Status == "matched"),
+                "Verified tagged-page output lost its logical order or ParentTree associations.");
+
+            var rotated = await SandboxDocument.Open(ClassicPdf.ReadFile(Path.Combine(output, "auto-tag-geometry.pdf")), token);
+            var review = await rotated.PreviewAutoTags(token);
+            var rotatedTarget = Path.Combine(output, "tagged-page-rotated.pdf");
+            await rotated.SaveAutoTags(rotatedTarget, review.Approval, token);
+            var box = TaggedPageOrder.Read(new ClassicPdf(ClassicPdf.ReadFile(rotatedTarget)), 0).Regions.Single().Bounds;
+            Require(box != null && Math.Abs(box.X - 80f / 300) < .001 && Math.Abs(box.Y - 30f / 260) < .001,
+                "The authored image overlay lost intrinsic crop or rotation.");
+            Console.WriteLine("Authored page order passed scoped text and image geometry, draft reorder, undo, redo and verified reopening.");
+        }
+
         private static byte[] AutoTagFixture(string first, string second, bool rtl = false, string shared = "% shared blank stream\n")
         {
             return Feasibility.BuildClassic(new[] {
@@ -403,6 +791,30 @@ namespace Pagivault.Windows
                 dpi.Images[1].DpiX == 300 && Math.Abs(dpi.Images[1].DpiY - 200d / 6) < .0001 &&
                 dpi.Images[2].DpiX == 4 && dpi.Images[2].DpiY == 4,
                 "PDF DPI did not account for independent placements, Form transforms, inline images and UserUnit.");
+
+            var parsed = new ClassicPdf(source);
+            var multi = parsed.Incremental(new Dictionary<int, string> {
+                { 2, "<< /Type /Pages /Count 4 /Kids [3 0 R 12 0 R 14 0 R 15 0 R] /Resources << /XObject << /Im 5 0 R /Form 6 0 R >> >> >>" },
+                { 12, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 720] /Contents 13 0 R >>" },
+                { 13, TestStream("q 144 0 0 72 15 15 cm /Im Do Q\n") },
+                { 14, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 720] >>" },
+                { 15, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 720] /Contents 16 0 R >>" },
+                { 16, TestStream("q 36 0 0 144 15 15 cm /Im Do Q\n") }
+            });
+            File.WriteAllBytes(Path.Combine(output, "document-image-dpi.pdf"), multi);
+            var all = await WorkerWire.Request<PdfDocumentImageDpiReport>("pdf-document-image-dpi", null, multi, null, token);
+            Require(all.Complete && all.PageCount == 4 && all.Pages.Count == 4 && all.ImageCount == 5 &&
+                all.Pages[1].Images.Single().DpiX == 150 && all.Pages[1].Images.Single().DpiY == 200 &&
+                all.Pages[2].Images.Count == 0 && all.Pages[3].Images.Single().DpiX == 600 && all.Pages[3].Images.Single().DpiY == 100,
+                "The document DPI inventory lost a page, reusable image placement or blank page.");
+            var incomplete = new ClassicPdf(multi).Incremental(new Dictionary<int, string> {
+                { 13, TestStream("q 144 0 0 72 15 15 cm /Im Do Q /Missing Do\n") }
+            });
+            File.WriteAllBytes(Path.Combine(output, "document-image-dpi-incomplete.pdf"), incomplete);
+            var partial = await WorkerWire.Request<PdfDocumentImageDpiReport>("pdf-document-image-dpi", null, incomplete, null, token);
+            Require(!partial.Complete && !partial.Pages[1].Complete && partial.Pages[1].Images.Count == 1 &&
+                partial.Pages[3].Complete && partial.Pages[3].Images.Count == 1 && partial.ImageCount == 5,
+                "An incomplete page lost already resolved placements or prevented later pages from being inspected.");
             var document = await SandboxDocument.Open(source, token);
             await document.Apply(new WorkerEdit { Kind = "add-chapter", Page = 0, Value = "Chapter \u03b2" }, token);
             var draft = WorkerWire.Deserialize<PdfChapter[]>(await document.Text("chapters", token));

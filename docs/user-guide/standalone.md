@@ -129,6 +129,8 @@ Choose **View → Find tag type…** to search exact authored types or mapped ro
 
 Choose **View → Preview tagged reading order** to read the resolved logical structure in the Inspector. The preview identifies tag roles, their PDF objects, and page locations when resolved. Use **View → Go to tagged element** for lists of resolved headings, links, tables, or tagged form fields.
 
+For a rendered view of an already-tagged PDF, choose **View → Review page reading order**. Select a page to see its tags in logical order. Clicking a numbered region selects its entry. Drag between two regions in the same supported structure group, or use **Move earlier** and **Move later** from the list. Each move updates the draft. Use the workbench's **Undo**, **Redo**, or **Save verified copy** after closing the review. Tags without reliable geometry stay in the list with **position unavailable**. This can include Form-stream text and marks whose position cannot be established.
+
 Choose **File → Export semantic HTML…** to write the preview as an offline HTML file. For supported tags Pagivault exports numbered headings, paragraphs, lists, figure descriptions and table structure. Table output keeps valid spans, row groups, supported header scope, and same-table header relationships resolved through the PDF identifier tree. Tagged widget labels are available as text. Form values, clickable destinations, figure images, scripts and other interactive content are excluded. Review notes identify downgraded structure and missing evidence. [W3C WAI table guidance](https://www.w3.org/WAI/tutorials/tables/)
 
 Select a Table tag and choose **Tools → Export tagged table…** for CSV or XLSX. CSV puts merged-cell contents in the first position and leaves the covered positions empty. It prefixes formula-like text with `Text: `. XLSX represents spans as merged cells and stores extracted values as text. Export any nested tables separately.
@@ -141,7 +143,15 @@ Choose **Tools → Find orphaned structure tags** to audit active indirect objec
 
 Open an untagged PDF and choose **Tools → Preview automatic tags**. Read the proposed structure in page order, including any notes on column order, table headers, figures and repeated margin text. Choose **Approve and Save As** to create a separate verified PDF. Open the copy to inspect and refine the generated tags through the structure tools.
 
-The proposal can use native text lines, direct image objects, and supported inline images to suggest headings, paragraphs, lists, tables, and figures. It recognizes aligned rows as possible tables and proposes their cells as data cells for you to review. Figure descriptions and text printed inside images require separate review. Repeated margin text is flagged as a possible artifact while retaining it in the proposed reading order. Review the reading order and roles against the document's purpose and verify accessibility before distribution.
+Select a page or block in the review tree to load the page and see numbered outlines in its proposed reading order. Click an outline or its number to select the corresponding block. To correct the order, drag a numbered region onto another region in its group. You can also use **Move up**, **Move down**, **Ctrl+Up**, or **Ctrl+Down** in the tree. Select a child in the tree to inspect a nested group, such as the rows of a detected table. Page sequence and hierarchy stay fixed. The outlines show inferred content regions, so use the rendered page and the text preview together when reviewing.
+
+Select a paragraph, heading, or table cell to see its available roles. Choose a role and click **Apply role**. A paragraph or heading can use **P** or levels **H1–H6**. A data cell in PDF 1.5 or later can become a table header with **Row**, **Column**, or **Both** scope. The text preview shows the new role and order before approval. **Reset review** restores the generated proposal, and **Cancel** discards the review edits. [ISO 32000-1:2008, Table 349](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=618)
+
+The proposal can use native text lines, direct and inline images, and supported Form XObjects to suggest headings, paragraphs, lists, tables, and figures. Each supported image-only Form placement gets one Figure. When an eligible Form contains native text, each placement gets its own stream and marked-content IDs in the verified copy. This lets reused and nested Forms contribute separate text blocks to reading order and text export. The Inspector identifies a scoped Form claim by its stream reference and MCID. Existing artifacts retain their markings.
+
+Text in Forms requires supported fonts, readable line geometry and bounded transforms. Clipped text, vector artwork, inaccessible resources, and unsupported Form operators can make the proposal ineligible for Save As.
+
+Pagivault recognizes aligned rows as possible tables and proposes their cells as data cells for you to review. Review figure descriptions and text printed inside images separately. Repeated margin text is flagged as a possible artifact while retaining it in the proposed reading order. Review the reading order and roles against the document's purpose and verify accessibility before distribution.
 
 This workflow accepts supported untagged PDF 1.4–1.7 documents, up to 200 pages. Native text requires a supported font encoding and reliable glyph widths. Existing structure, annotations, form fields, protected files and page content with unresolved coverage can make a proposal unavailable. Every published copy must reopen with the proposed tags, matched page ownership, recoverable text and matching verification rasters.
 
@@ -163,7 +173,9 @@ For a PDF that opens in **Viewing only**, choose **Make OCR copy…** to save a 
 
 ### Check image DPI and add chapters
 
-Choose **Tools → Inspect image DPI** and open a TIFF, JPEG, PNG, BMP, or GIF. Pagivault shows the pixel dimensions and stored horizontal and vertical DPI. TIFF results are listed per frame. If the file provides no physical resolution, the inspector shows it as unspecified. For an open PDF, choose **Tools → Inspect PDF page image DPI**. Pagivault calculates each supported image placement’s effective DPI using its pixel dimensions and size on the page. One image drawn at multiple sizes can have several effective resolutions.
+Choose **Tools → Inspect image DPI** and open a TIFF, JPEG, PNG, BMP, or GIF. Pagivault shows pixel dimensions and stored horizontal and vertical DPI. TIFF results are listed per frame. If the file provides no physical resolution, the inspector shows it as unspecified.
+
+For a PDF, choose **Tools → Inspect all PDF image DPI** for one report grouped by page. Choose **Inspect PDF page image DPI** to focus on the current page. Pagivault calculates each supported image placement’s effective DPI using its pixel dimensions and size on the page. A reused image can have different DPI at different sizes. Unsupported or malformed content and inspection limits are reported, and results from other pages are retained. Coverage includes direct images, supported inline images, and images inside standard Form XObjects.
 
 To create a chapter bookmark, go to its starting page and choose **Edit → Add chapter bookmark**. Enter a title, then use **File → Save verified copy** to save your changes. **View → PDF chapters** lists the outline, including nested bookmarks, and opens destinations within the document. New chapter bookmarks are added at the top level, after any existing outline entries.
 
@@ -230,6 +242,7 @@ Use `objects` to list an index page and `object` to inspect an individual object
 .\Pagivault-Cli.exe reparent-tag document.pdf moved-tag.pdf 9 24
 .\Pagivault-Cli.exe wrap-tag document.pdf grouped-tag.pdf 9 Div
 .\Pagivault-Cli.exe move-tag document.pdf reordered.pdf 8 after 13
+.\Pagivault-Cli.exe tagged-order-page document.pdf 1
 .\Pagivault-Cli.exe marked-content document.pdf 1
 .\Pagivault-Cli.exe form-owners document.pdf 1
 .\Pagivault-Cli.exe annotation-owners document.pdf 1
@@ -263,6 +276,7 @@ $proposal | ConvertTo-Json -Depth 12
 .\Pagivault-Cli.exe searchable-ocr scanned.pdf searchable-region.pdf --page 2 --region 6 16 69 17
 .\Pagivault-Cli.exe image-info scan.tiff
 .\Pagivault-Cli.exe pdf-image-dpi document.pdf 1
+.\Pagivault-Cli.exe pdf-image-dpi document.pdf --all
 .\Pagivault-Cli.exe chapters document.pdf
 .\Pagivault-Cli.exe add-chapter document.pdf with-chapters.pdf 3 "Chapter 1"
 .\Pagivault-Cli.exe make-ocr-copy original.pdf image-copy.pdf
@@ -273,6 +287,23 @@ $proposal | ConvertTo-Json -Depth 12
 Commands emit JSON by default. Common exit codes are 0 for successful completion, 1 for identified review items or scoped differences, and 2 for a command or document error. Batch processes top-level PDFs, includes per-file failures and exits 2 if any file failed. Suggestions exit 0 after analysis, including an empty suggestion list. Only compare supported document pairs. A diff can report matching structures and page rasters while the file hashes differ.
 
 After reviewing the auto-tag proposal, run `.\Pagivault-Cli.exe auto-tag untagged.pdf tagged-copy.pdf $proposal.Approval` if `CanApply` is true. A preview that cannot be applied returns exit code 1 and includes review notes.
+
+In the CLI preview, a block's `Bounds` gives its normalized `X`, `Y`, `Width`, and `Height` on the visible, intrinsically rotated page. The top-left corner is the origin. Recognized table, row, and other group bounds enclose the inferred regions of their children.
+
+For CLI corrections, save a UTF-8 JSON file containing the preview's `OrderBasis` as `Basis` and at least one change in `Groups` or `Roles`. Each group lists a `Parent` ID and its complete `Children` list in the requested order. Use a page's `OrderParent` for its top-level blocks or a block's `OrderId` for its children. Use each sibling ID once. Each role change lists the block's `OrderId` as `Id` and a `Role` from its `AllowedRoles`. Include `Scope` with `Row`, `Column`, or `Both` for `TH`. A plan can include both order and role changes.
+
+The following commands reverse the top-level blocks of a page with at least two blocks and request a new approval token.
+
+```powershell
+$page = $proposal.Pages[0]
+$children = [int[]] $page.Blocks.OrderId
+[Array]::Reverse($children)
+@{ Basis = $proposal.OrderBasis; Groups = @(@{ Parent = $page.OrderParent; Children = $children }) } |
+  ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 order.json
+$reviewed = .\Pagivault-Cli.exe auto-tag-preview untagged.pdf --review order.json | ConvertFrom-Json
+```
+
+Review the adjusted proposal, then run `.\Pagivault-Cli.exe auto-tag untagged.pdf tagged-copy.pdf $reviewed.Approval --review order.json`. A changed plan requires a fresh preview and approval. The existing `--order` spelling also accepts the review file.
 
 `compare-findings` exits 1 when the current PDF introduces a **Review** finding. Manual-only changes exit 0. Keep matched inputs under version control or another known revision history for stable object and page identities.
 

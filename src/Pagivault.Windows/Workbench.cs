@@ -396,6 +396,7 @@ namespace Pagivault.Windows
             }
             view.DropDownItems.Add(jump);
             AddMenu(view, "Preview tagged &reading order", PreviewSemanticReadingOrder);
+            AddMenu(view, "Review &page reading order\u2026", ReviewTaggedPages);
             AddMenu(view, "PDF &chapters…", ShowChapters);
             AddMenu(view, "Fit &page", () => FitPage(false));
             AddMenu(view, "Fit &width", () => FitPage(true));
@@ -404,6 +405,7 @@ namespace Pagivault.Windows
             var assist = new ToolStripMenuItem("&Tools");
             AddMenu(assist, "Inspect image &DPI…", InspectImageDpi);
             AddMenu(assist, "Inspect PDF page image DPI", InspectPageImageDpi);
+            AddMenu(assist, "Inspect all PDF image DPI", InspectDocumentImageDpi);
             AddMenu(assist, "Recognize te&xt in an area…", () => ArmPageTool("recognize-region"));
             AddMenu(assist, "Browse PDF &objects…", BrowsePdfObjects);
             AddMenu(assist, "Inspect table &grid", InspectTableGrid);
@@ -1267,6 +1269,30 @@ namespace Pagivault.Windows
             });
         }
 
+        private Task InspectDocumentImageDpi()
+        {
+            if (!CanInspect || busy) return Task.FromResult(0);
+            return Perform("Calculating image DPI across the PDF…", async delegate
+            {
+                var report = WorkerWire.Deserialize<PdfDocumentImageDpiReport>(await document.Text("pdf-document-image-dpi", Token));
+                var text = new StringBuilder();
+                text.AppendLine(report.ImageCount + " image placement(s) across " + report.PagesInspected +
+                    " of " + report.PageCount + " page(s).");
+                if (!report.Complete)
+                    text.AppendLine(report.Notice ?? "Some page placements could not be inspected. See the page notices below.");
+                foreach (var entry in report.Pages.Where(item => item.Images.Count != 0 || !item.Complete))
+                {
+                    text.AppendLine().AppendLine("Page " + entry.Page);
+                    foreach (var image in entry.Images)
+                        text.Append(image.Image).Append("  ·  ").Append(image.Width).Append(" × ").Append(image.Height)
+                            .Append(" pixels  ·  ").AppendLine(FormatImageDpi(image.DpiX, image.DpiY));
+                    if (!entry.Complete) text.AppendLine(entry.Notice);
+                }
+                SetDetails("Effective image DPI  ·  Entire PDF", text.ToString());
+                status.Text = report.Complete ? "Document image placement inspection complete." : "Document image placement inspection is incomplete.";
+            });
+        }
+
         private async Task ChooseStructureTag(string category)
         {
             if (busy || !CanInspect) return;
@@ -1722,7 +1748,8 @@ namespace Pagivault.Windows
             SetDetails("/" + selected.Type + "  ·  " + selected.Number + " " + selected.Generation + " R",
                 "Mapped role  /" + selected.Role + Environment.NewLine +
                 "Page  " + (selected.Page >= 0 ? (selected.Page + 1).ToString() : "Unresolved") + Environment.NewLine +
-                "MCID  " + (selected.Mcid >= 0 ? selected.Mcid.ToString() : "Unresolved") + Environment.NewLine +
+                (selected.FormStream == null ? "MCID  " + (selected.Mcid >= 0 ? selected.Mcid.ToString() : "Unresolved") :
+                    "Form  " + selected.FormStream + "  ·  Claimed MCID " + selected.FormMcid) + Environment.NewLine +
                 "Overlay  " + (pageView.Highlight.HasValue ? "Marked rectangle" : "Unsupported geometry") +
                 (selected.Role == "Figure" ? Environment.NewLine + "Figure description  " + (selected.Alt ?? "Missing") : "") +
                 (selected.Role == "Link" && selected.Alt != null ? Environment.NewLine + "Link alternate text  " + selected.Alt : "") +
@@ -2003,6 +2030,24 @@ namespace Pagivault.Windows
             });
         }
 
+        private async Task ReviewTaggedPages()
+        {
+            if (busy || !CanInspect) return;
+            if (document.Snapshot.Tags.Length == 0)
+            {
+                status.Text = "Open a tagged PDF to review its page reading order.";
+                return;
+            }
+            int initialCount = document.Count;
+            using (var dialog = new TaggedOrderDialog(document, page))
+            {
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                dialog.ShowDialog(this);
+            }
+            if (document.Count != initialCount) await ChangeDraft(() => Task.FromResult<DisplayPage>(null));
+        }
+
         private async Task ExportSemanticHtml()
         {
             if (busy || !CanInspect) return;
@@ -2122,39 +2167,13 @@ namespace Pagivault.Windows
             });
             if (proposal == null || document != source) return;
 
-            var summary = new StringBuilder();
-            foreach (string note in proposal.Notes) summary.AppendLine(note);
-            if (proposal.ArtifactSuggestions.Length != 0)
+            AutoTagReviewPlan edits;
+            using (var review = new AutoTagReviewDialog(proposal, source.RenderAutoTagPage))
             {
-                summary.AppendLine().AppendLine("Review repeated margin text as possible artifacts. The proposal treats this text as content.");
-                foreach (var suggestion in proposal.ArtifactSuggestions)
-                    summary.Append(suggestion.Position).Append(" on pages ").Append(string.Join(", ", suggestion.Pages))
-                        .Append("  ").AppendLine(suggestion.Text);
-            }
-            foreach (var pagePlan in proposal.Pages)
-            {
-                summary.AppendLine().Append("Page ").AppendLine(pagePlan.Page.ToString());
-                foreach (string note in pagePlan.Notes) summary.AppendLine(note);
-                AppendTagPreview(summary, pagePlan.Blocks, 0);
-            }
-            using (var review = new Form { Text = "Review proposed PDF tags", StartPosition = FormStartPosition.CenterParent,
-                ClientSize = new Size(690, 470), MinimumSize = new Size(435, 290), MinimizeBox = false })
-            {
-                var text = new TextBox { ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill,
-                    AccessibleName = "Proposed structure in reading order", Text = summary.ToString() };
-                var actions = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 50, Padding = new Padding(9, 6, 9, 0) };
-                var approve = new Button { Text = "Approve and Save As\u2026", AutoSize = true, Enabled = proposal.CanApply,
-                    DialogResult = DialogResult.OK };
-                var close = new Button { Text = proposal.CanApply ? "Cancel" : "Close", AutoSize = true, DialogResult = DialogResult.Cancel };
-                actions.Controls.Add(approve);
-                actions.Controls.Add(close);
-                review.Controls.Add(text);
-                review.Controls.Add(actions);
-                review.CancelButton = close;
                 ColorControl(review);
                 StyleDialog(review);
-                review.ActiveControl = text;
                 if (review.ShowDialog(this) != DialogResult.OK || !proposal.CanApply) return;
+                edits = review.ChangedReview();
             }
             using (var destination = new SaveFileDialog { Title = "Save verified tagged copy", DefaultExt = "pdf",
                 Filter = "PDF documents (*.pdf)|*.pdf", OverwritePrompt = false, FileName = filename + "-tagged.pdf" })
@@ -2162,20 +2181,9 @@ namespace Pagivault.Windows
                 if (destination.ShowDialog(this) != DialogResult.OK) return;
                 await Perform("Writing and verifying tags on every page\u2026", async delegate
                 {
-                    await source.SaveAutoTags(destination.FileName, proposal.Approval, Token);
+                    await source.SaveAutoTags(destination.FileName, edits == null ? proposal.Approval : edits.Approval(), Token, edits);
                     status.Text = "Tagged PDF saved. Open the copy to inspect the new structure.";
                 });
-            }
-        }
-
-        private static void AppendTagPreview(StringBuilder summary, AutoTagBlock[] blocks, int depth)
-        {
-            foreach (var block in blocks)
-            {
-                summary.Append(' ', depth * 2).Append(block.Role);
-                if (!string.IsNullOrEmpty(block.Text)) summary.Append("  ").Append(block.Text);
-                summary.AppendLine();
-                AppendTagPreview(summary, block.Children, depth + 1);
             }
         }
 
@@ -3128,6 +3136,19 @@ namespace Pagivault.Windows
             await LoadDocument(input);
             if (tree.Nodes.Count != 1 || document.Snapshot.PageCount != 1 || !details.Text.Contains("Engineering fixture"))
                 throw new InvalidDataException("Desktop did not load the expected fixture.");
+            var documentDpiFixture = Path.Combine(folder, "document-image-dpi.pdf");
+            if (File.Exists(documentDpiFixture))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(documentDpiFixture);
+                await InspectDocumentImageDpi();
+                if (!details.Text.Contains("5 image placement(s) across 4 of 4 page(s)") ||
+                    !details.Text.Contains("Page 4") || !details.Text.Contains("600 × 100 DPI") || page != 0)
+                    throw new InvalidDataException("Desktop document DPI inventory omitted later placements or changed the current page.");
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+                Console.WriteLine("Desktop document DPI inventory passed with placements across four pages.");
+            }
             var publication = Path.Combine(folder, "publication-tools-source.pdf");
             if (File.Exists(publication))
             {
@@ -3398,25 +3419,149 @@ namespace Pagivault.Windows
                 var originalTab = activeTab;
                 int originalCount = tabs.TabCount;
                 await LoadDocument(autoTagSource);
-                bool reviewed = false;
-                await UseSmokeDialog("Review proposed PDF tags", dialog =>
+                bool reviewed = false, reordered = false, visualReviewed = false;
+                Exception reviewError = null;
+                await UseSmokeDialog("Review proposed PDF tags", async dialog =>
                 {
-                    string summary = dialog.Controls.OfType<TextBox>().Single().Text;
-                    reviewed = summary.Contains("H1  Quarterly notes") && summary.Contains("Figure") &&
-                        summary.Contains("Left column line 1") && dialog.AcceptButton == null;
-                    ((Button)dialog.CancelButton).PerformClick();
+                    try
+                    {
+                        var visual = (AutoTagReviewDialog)dialog;
+                        await visual.PageReady;
+                        var summary = dialog.Controls.OfType<TextBox>().Single();
+                        reviewed = summary.Text.Contains("H1  Quarterly notes") && summary.Text.Contains("Figure") &&
+                            summary.Text.Contains("Left column line 1") && dialog.AcceptButton == null;
+                        var orderTree = dialog.Controls.OfType<TreeView>().Single();
+                        var panels = dialog.Controls.OfType<FlowLayoutPanel>();
+                        var buttons = panels.Single(panel => panel.Dock == DockStyle.Bottom).Controls.OfType<Button>();
+                        var roleActions = panels.Single(panel => panel.Dock == DockStyle.Top);
+                        var role = roleActions.Controls.OfType<ComboBox>().Single();
+                        var apply = roleActions.Controls.OfType<Button>().Single();
+                        var up = buttons.Single(control => control.Text == "Move &up");
+                        var down = buttons.Single(control => control.Text == "Move &down");
+                        var reset = buttons.Single(control => control.Text == "&Reset review");
+                        bool pagesFixed = !up.Enabled && !down.Enabled && !role.Enabled;
+                        var canvas = dialog.Controls.OfType<AutoTagPageCanvas>().Single();
+                        var firstPage = orderTree.Nodes[0];
+                        var titleNode = firstPage.Nodes[0];
+                        bool firstRaster = canvas.HasImage && canvas.Page == 1 && !canvas.RegionBounds(0).IsEmpty;
+                        if (firstRaster)
+                        {
+                            SendReviewPointer(canvas, 0x0201, canvas.RegionBounds(0), true);
+                            SendReviewPointer(canvas, 0x0202, canvas.RegionBounds(0), false);
+                        }
+                        bool clicked = orderTree.SelectedNode == titleNode;
+                        var lastBox = canvas.RegionBounds(firstPage.Nodes.Count - 1);
+                        if (clicked && !lastBox.IsEmpty)
+                        {
+                            SendReviewPointer(canvas, 0x0201, canvas.RegionBounds(0), true);
+                            SendReviewPointer(canvas, 0x0200, lastBox, true);
+                            SendReviewPointer(canvas, 0x0202, lastBox, false);
+                        }
+                        bool dragged = firstPage.Nodes[firstPage.Nodes.Count - 1] == titleNode && visual.ChangedReview() != null;
+                        orderTree.SelectedNode = orderTree.Nodes[1];
+                        await visual.PageReady;
+                        bool secondRaster = canvas.HasImage && canvas.Page == 2 && !canvas.RegionBounds(0).IsEmpty;
+                        orderTree.SelectedNode = orderTree.Nodes[0];
+                        var superseded = visual.PageReady;
+                        orderTree.SelectedNode = orderTree.Nodes[1];
+                        await Task.WhenAll(superseded, visual.PageReady);
+                        visualReviewed = firstRaster && clicked && dragged && secondRaster && canvas.HasImage && canvas.Page == 2;
+                        reset.PerformClick();
+                        await visual.PageReady;
+                        orderTree.SelectedNode = orderTree.Nodes[0].Nodes[1].Nodes[1];
+                        up.PerformClick();
+                        var edit = ((AutoTagReviewDialog)dialog).ChangedReview();
+                        bool nestedMoved = edit != null && edit.Groups.Length == 1 &&
+                            summary.Text.IndexOf("The second line follows.", StringComparison.Ordinal) <
+                            summary.Text.IndexOf("Work continued in April.", StringComparison.Ordinal);
+                        orderTree.SelectedNode = orderTree.Nodes[0].Nodes[0];
+                        role.SelectedIndex = role.FindStringExact("H2");
+                        apply.PerformClick();
+                        orderTree.SelectedNode = orderTree.Nodes[0].Nodes[3].Nodes[0].Nodes[0];
+                        role.SelectedIndex = role.FindStringExact("TH (Column header)");
+                        apply.PerformClick();
+                        edit = ((AutoTagReviewDialog)dialog).ChangedReview();
+                        bool rolesChanged = edit != null && edit.Roles.Length == 2 &&
+                            summary.Text.Contains("H2  Quarterly notes") && summary.Text.Contains("TH (Column header)  North");
+                        reset.PerformClick();
+                        bool restored = ((AutoTagReviewDialog)dialog).ChangedReview() == null && summary.Text.Contains("H1  Quarterly notes");
+                        orderTree.SelectedNode = orderTree.Nodes[0].Nodes[0];
+                        down.PerformClick();
+                        reordered = pagesFixed && nestedMoved && rolesChanged && restored && ((AutoTagReviewDialog)dialog).ChangedReview() != null;
+                    }
+                    catch (Exception error) { reviewError = error; }
+                    finally { ((Button)dialog.CancelButton).PerformClick(); }
                 }, PreviewAutoTags);
-                if (!reviewed || document.Count != 0 || tree.Nodes.Count != 0)
+                if (reviewError != null) throw new InvalidDataException("The rendered proposal review failed.", reviewError);
+                if (!reviewed || !reordered || !visualReviewed || document.Count != 0 || tree.Nodes.Count != 0)
                     throw new InvalidDataException("Closing the proposed-tag review changed the source or omitted the layout.");
                 await CloseTab();
-                await LoadDocument(Path.Combine(folder, "auto-tag-verified.pdf"));
+                var reviewedCopy = Path.Combine(folder, "auto-tag-roles-verified.pdf");
+                await LoadDocument(reviewedCopy);
                 if (tree.Nodes.Count != 1 || document.Snapshot.Tags.Single().Role != "Document")
                     throw new InvalidDataException("The verified tagged copy did not expose its new structure in the desktop.");
+                var tags = Nodes(tree.Nodes).Select(node => (TagSnapshot)node.Tag);
+                if (!tags.Any(tag => tag.Role == "H2") || !tags.Any(tag => tag.Role == "TH" && tag.HeaderScope == "Column"))
+                    throw new InvalidDataException("The reopened desktop structure omitted the revised heading or table header.");
                 await CloseTab();
                 if (activeTab != originalTab) await ActivateTab(originalTab);
                 if (tabs.TabCount != originalCount || activeTab != originalTab)
                     throw new InvalidDataException("The desktop did not restore its tab state after the auto-tag smoke check.");
-                Console.WriteLine("Desktop auto-tag review and cancellation passed, and the verified tags reopened in the structure pane.");
+                Console.WriteLine("Desktop auto-tag role and sibling edits, reset and cancellation passed. Reviewed roles reopened in the structure pane.");
+                Console.WriteLine("Desktop rendered proposal passed region selection, drag reorder, and rapid page navigation.");
+            }
+            var imageFormSource = Path.Combine(folder, "image-form-tags-source.pdf");
+            if (File.Exists(Path.Combine(folder, "tagged-page-reordered.pdf")))
+                await SmokeTaggedPageOrder(Path.Combine(folder, "auto-tag-verified.pdf"));
+            if (File.Exists(imageFormSource))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(imageFormSource);
+                bool reviewed = false;
+                await UseSmokeDialog("Review proposed PDF tags", dialog =>
+                {
+                    string summary = dialog.Controls.OfType<TextBox>().Single().Text;
+                    reviewed = summary.Contains("single figure at its page placement") && summary.Contains("Separate caption");
+                    ((Button)dialog.CancelButton).PerformClick();
+                }, PreviewAutoTags);
+                if (!reviewed) throw new InvalidDataException("The auto-tag review omitted the Form placement or surrounding text.");
+                if (document.Count != 0 || tree.Nodes.Count != 0)
+                    throw new InvalidDataException("Closing the Form proposal changed the untagged document.");
+                await CloseTab();
+                await LoadDocument(Path.Combine(folder, "image-form-tags-verified.pdf"));
+                if (document.Snapshot.Tags.Single().Children.SelectMany(section => section.Children)
+                    .Count(tag => tag.Role == "Figure") != 3)
+                    throw new InvalidDataException("The desktop did not reopen each independently tagged Form placement.");
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+                Console.WriteLine("Desktop image Form proposal and reopened Figure tags passed.");
+            }
+            var nativeFormSource = Path.Combine(folder, "native-form-tags-source.pdf");
+            if (File.Exists(nativeFormSource))
+            {
+                var originalTab = activeTab;
+                await LoadDocument(nativeFormSource);
+                bool reviewed = false;
+                await UseSmokeDialog("Review proposed PDF tags", dialog =>
+                {
+                    string summary = dialog.Controls.OfType<TextBox>().Single().Text;
+                    reviewed = summary.Contains("text inside Form placements") && summary.Contains("First Form line");
+                    ((Button)dialog.CancelButton).PerformClick();
+                }, PreviewAutoTags);
+                if (!reviewed || document.Count != 0 || tree.Nodes.Count != 0)
+                    throw new InvalidDataException("The desktop Form text review omitted its content or modified the source.");
+                await CloseTab();
+                await LoadDocument(Path.Combine(folder, "native-form-tags-verified.pdf"));
+                tree.SelectedNode = Nodes(tree.Nodes).First(node => ((TagSnapshot)node.Tag).FormStream != null);
+                selected = (TagSnapshot)tree.SelectedNode.Tag;
+                await UpdateSelection();
+                if (!details.Text.Contains(selected.FormStream + "  ·  Claimed MCID ") || selected.Mcid != -1)
+                    throw new InvalidDataException("The desktop Inspector did not distinguish the Form stream MCID from a page MCID.");
+                await PreviewSemanticReadingOrder();
+                if (!details.Text.Contains("First Form line")) throw new InvalidDataException("The desktop reading-order preview lost the Form text.");
+                await CloseTab();
+                if (activeTab != originalTab) await ActivateTab(originalTab);
+                Console.WriteLine("Desktop native Form text proposal, scope and semantic reading-order preview passed.");
             }
             var semanticFixture = Path.Combine(folder, "semantic-preview.pdf");
             if (File.Exists(semanticFixture))
@@ -3870,6 +4015,63 @@ namespace Pagivault.Windows
                     image.Save(target, System.Drawing.Imaging.ImageFormat.Png);
             }
         }
+
+        private async Task SmokeTaggedPageOrder(string path)
+        {
+            var originalTab = activeTab;
+            await LoadDocument(path);
+            bool moved = false, navigated = false;
+            Exception failure = null;
+            await UseSmokeDialog("Review tagged reading order", async window =>
+            {
+                try
+                {
+                    var dialog = (TaggedOrderDialog)window;
+                    await dialog.PageReady;
+                    var canvas = dialog.Controls.OfType<AutoTagPageCanvas>().Single();
+                    var list = dialog.Controls.OfType<ListBox>().Single();
+                    var items = list.Items.Cast<string>().ToList();
+                    int from = items.FindIndex(item => item.Contains("Quarterly notes"));
+                    int to = items.FindIndex(item => item.Contains("/Figure"));
+                    if (from < 0 || to < 0 || !canvas.HasImage ||
+                        canvas.RegionBounds(from).IsEmpty || canvas.RegionBounds(to).IsEmpty)
+                        throw new InvalidDataException("The authored desktop overlay did not locate the heading and figure.");
+                    SendReviewPointer(canvas, 0x0201, canvas.RegionBounds(from), true);
+                    SendReviewPointer(canvas, 0x0202, canvas.RegionBounds(from), false);
+                    bool selectedRegion = list.SelectedIndex == from;
+                    SendReviewPointer(canvas, 0x0201, canvas.RegionBounds(from), true);
+                    SendReviewPointer(canvas, 0x0200, canvas.RegionBounds(to), true);
+                    SendReviewPointer(canvas, 0x0202, canvas.RegionBounds(to), false);
+                    await dialog.EditReady;
+                    moved = selectedRegion && document.Count == 1 &&
+                        list.Items[list.Items.Count - 1].ToString().Contains("Quarterly notes");
+                    var pageNumber = dialog.Controls.OfType<FlowLayoutPanel>().SelectMany(panel => panel.Controls.OfType<NumericUpDown>()).Single();
+                    pageNumber.Value = 2;
+                    await dialog.PageReady;
+                    navigated = canvas.HasImage && canvas.Page == 2 && list.Items.Cast<string>().Any(item => item.Contains("Right column line 1"));
+                }
+                catch (Exception error) { failure = error; }
+                finally { ((Button)window.CancelButton).PerformClick(); }
+            }, ReviewTaggedPages);
+            if (failure != null) throw new InvalidDataException("The authored reading-order dialog failed.", failure);
+            if (!moved || !navigated || document.Snapshot.Tags.Single().Children[0].Children.Last().Role != "H1")
+                throw new InvalidDataException("The authored desktop draft lost its page or reordered tag.");
+            await ChangeHistory(false);
+            if (document.Snapshot.Tags.Single().Children[0].Children[0].Role != "H1")
+                throw new InvalidDataException("Workbench Undo did not restore the rendered drag edit.");
+            await CloseTab();
+            if (activeTab != originalTab) await ActivateTab(originalTab);
+            Console.WriteLine("Desktop authored reading order passed rendered drag, page navigation, draft synchronization and Undo.");
+        }
+
+        private static void SendReviewPointer(AutoTagPageCanvas page, uint message, RectangleF target, bool pressed)
+        {
+            int x = (int)(target.Left + target.Width / 2), y = (int)(target.Top + target.Height / 2);
+            SendMessage(page.Handle, message, new IntPtr(pressed ? 1 : 0), new IntPtr((y << 16) | x));
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr flags, IntPtr point);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
