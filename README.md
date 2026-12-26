@@ -1,16 +1,18 @@
+<p align="center"><img src="docs/images/pagivault-mark.png" width="64" height="64" alt=""></p>
+
 <h1 align="center">Pagivault</h1>
 
-<p align="center">A local Windows workbench for editing, inspecting, and exporting PDFs.</p>
+<p align="center"><strong>A desktop PDF workbench for Windows</strong><br> Edit text and scans, review accessibility, and check print resolution. Your documents stay on your PC.</p>
 
 <p align="center">
-  <a href="https://github.com/DiosDevelopment/pagivault/releases/tag/v1.3.2"><img src="https://img.shields.io/badge/Download%201.3.2-14675E?style=for-the-badge" alt="Download Pagivault 1.3.2"></a>&nbsp;
-  <a href="https://paypal.me/thatonefalcon"><img src="https://img.shields.io/badge/Love%20it%3F%20Support%20it%21-003087?style=for-the-badge&amp;logo=paypal&amp;logoColor=white" alt="Love it? Support it! via PayPal"></a>&nbsp;
-  <a href="docs/user-guide/standalone.md"><img src="https://img.shields.io/badge/User%20guide-304057?style=for-the-badge" alt="User guide"></a>&nbsp;
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-304057?style=for-the-badge" alt="License"></a>
+  <a href="#download-for-windows"><img src="docs/images/action-download.png" width="149" height="36" alt="Download Pagivault 1.3.2"></a>
+  <a href="https://paypal.me/thatonefalcon"><img src="docs/images/action-support.png" width="174" height="36" alt="Love it? Support it! via PayPal"></a>
+  <a href="docs/user-guide/standalone.md"><img src="docs/images/action-guide.png" width="121" height="36" alt="Read the user guide"></a>
 </p>
 
 <p align="center">
-  <img src="docs/images/workbench.png" width="1080" alt="Pagivault editing scanned text and native PDF text on the same page, with separate amber and blue outlines">
+  <a href="docs/images/workbench.png"><img src="docs/images/workbench.png" width="1080" alt="Pagivault displays a publication proof with its tag tree on the left and effective image DPI for all three pages in the Inspector on the right."></a>
+  <br><sub>Check effective image DPI across an entire PDF. <a href="docs/publication-proof.pdf">Open the sample PDF</a>.</sub>
 </p>
 
 ## Download for Windows
@@ -20,9 +22,33 @@
 | x64 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.2/Pagivault-1.3.2-Windows-x64.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.2/Pagivault-Windows-x64.zip) |
 | x86 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.2/Pagivault-1.3.2-Windows-x86.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.3.2/Pagivault-Windows-x86.zip) |
 
-Each package contains the desktop app, CLI, license, and font data notices. The release includes SHA-256 checksums. The same packages are in [dist/](dist/). The binaries are unsigned.
+Both formats include the desktop app and CLI. Use the MSI to install per user, or unzip the portable build and run `Pagivault.exe`. The [release page](https://github.com/DiosDevelopment/pagivault/releases/tag/v1.3.2) provides SHA-256 checksums. The binaries are unsigned.
 
 Use x64 on Windows 11 x64. The x86 build targets 32-bit Windows 10 22H2 and was verified as a 32-bit process on Windows 11 x64. Native 32-bit Windows 10 remains unverified. English OCR uses the Windows language component. [Installation and verification instructions](docs/user-guide/standalone.md)
+
+## A closer look
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/images/text-editing.png"><img src="docs/images/text-editing.png" alt="Inline PDF title editor, with blue boxes around native text and amber boxes around OCR text in a chart."></a>
+      <br><strong>Edit text on the page</strong>
+      <br>Click a blue outline to edit supported native text, or an amber outline to replace recognized text.
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/images/reading-order.png"><img src="docs/images/reading-order.png" alt="Numbered regions on the page follow the revised tag order, with the figure before its caption."></a>
+      <br><strong>Review reading order visually</strong>
+      <br>Drag numbered sibling tags into the right order and save a verified copy.
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>Watch the reading-order demo</summary>
+<br>
+<img src="docs/images/reading-order-demo.gif" width="910" alt="The user selects the caption, drags it onto the figure region, and the ordered tag list updates so the figure comes first.">
+<p>The caption moves from third to fourth in the tag order. It keeps its position on the printed page.</p>
+</details>
 
 ## What you can do
 
@@ -45,6 +71,8 @@ Use x64 on Windows 11 x64. The x86 build targets 32-bit Windows 10 22H2 and was 
 OCR and manual edits rebuild the selected area, so its appearance can change. If a document opens in **Viewing only** mode, choose **Make OCR copy** to start with an image-based copy. [Supported workflows and limits](docs/user-guide/standalone.md)
 
 ## Build from source
+
+[![Windows build and PDF checks](https://github.com/DiosDevelopment/pagivault/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/DiosDevelopment/pagivault/actions/workflows/build.yml)
 
 Use Windows with the .NET Framework C# compiler and the Windows SDK `Windows.winmd` metadata.
 
