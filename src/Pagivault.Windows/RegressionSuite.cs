@@ -630,9 +630,7 @@ namespace Pagivault.Windows
             {
                 Require(Math.Abs((double)image.Width / image.Height - 300d / 260d) < .02 &&
                     image.Width <= 1440 && image.Height <= 1440, "Proposal raster used a different visible page or exceeded its budget.");
-                var pixel = image.GetPixel((int)((box.X + box.Width / 2) * image.Width), (int)((box.Y + box.Height / 2) * image.Height));
-                Require(Math.Abs(pixel.R - 0x25) < 8 && Math.Abs(pixel.G - 0x63) < 8 && Math.Abs(pixel.B - 0xa0) < 8,
-                    "Proposal geometry did not land on the actual rasterized figure.");
+                RequireBlueFigure(image, box, "Proposal geometry did not land on the actual rasterized figure.");
             }
             var text = await SandboxDocument.Open(ClassicPdf.ReadFile(Path.Combine(output, "auto-tag-source.pdf")), token);
             var first = await text.PreviewAutoTags(token);
@@ -661,14 +659,18 @@ namespace Pagivault.Windows
             var token = CancellationToken.None;
             var document = await SandboxDocument.Open(original, token);
             var first = await document.ReadTaggedOrderPage(0, token);
-            byte[] raster;
-            using (first.Item2) raster = PdfEdits.RasterDigest(first.Item2);
             var heading = first.Item1.Regions.Single(region => region.Text == "Quarterly notes");
             var figure = first.Item1.Regions.Single(region => region.Role == "Figure");
             Require(first.Item1.Page == 1 && heading.Bounds != null && figure.Bounds != null &&
                 heading.MoveParent != null && heading.MoveParent == figure.MoveParent &&
                 heading.Bounds.Y < figure.Bounds.Y && first.Item1.Regions.First().Number == heading.Number,
                 "Authored reading order did not map the page heading and image to their source positions.");
+            Size rasterSize;
+            using (first.Item2)
+            {
+                rasterSize = first.Item2.Size;
+                RequireBlueFigure(first.Item2, figure.Bounds, "Authored reading-order raster lost the source figure.");
+            }
             var second = await document.ReadTaggedOrderPage(1, token);
             using (second.Item2)
                 Require(second.Item1.Page == 2 && second.Item1.Regions.Any(region => region.Bounds != null &&
@@ -684,7 +686,9 @@ namespace Pagivault.Windows
                 Require(last.Bounds != null && last.Bounds.X == heading.Bounds.X && last.Bounds.Y == heading.Bounds.Y &&
                     last.Bounds.Width == heading.Bounds.Width && last.Bounds.Height == heading.Bounds.Height,
                     "Draft order changed the heading's geometry.");
-                Require(PdfEdits.RasterDigest(moved.Item2).SequenceEqual(raster), "Draft order changed the rendered pixels.");
+                // The exact full-page comparison runs during Save As in a single worker.
+                Require(moved.Item2.Size == rasterSize, "Draft order changed the rendered page size.");
+                RequireBlueFigure(moved.Item2, figure.Bounds, "Draft reading-order raster lost the source figure.");
             }
             await document.ChangeHistory(false, token);
             var undo = await document.ReadTaggedOrderPage(0, token);
@@ -694,6 +698,12 @@ namespace Pagivault.Windows
             await document.Save(destination, token);
             var copy = ClassicPdf.ReadFile(destination);
             var reopened = new ClassicPdf(copy);
+            var originalPdf = new ClassicPdf(original);
+            var references = reopened.ObjectReferences().ToArray();
+            Require(references.Select(DocumentAnalysis.ObjectLabel).SequenceEqual(originalPdf.ObjectReferences().Select(DocumentAnalysis.ObjectLabel)) &&
+                references.Where(reference => reopened.Resolve(reference).Start >= original.Length)
+                    .Select(DocumentAnalysis.ObjectLabel).SequenceEqual(new[] { heading.MoveParent }),
+                "Verified order-only save revised objects outside the shared structure parent.");
             Require(copy.Take(original.Length).SequenceEqual(original) && TaggedPageOrder.Read(reopened, 0).Regions.Last().Number == heading.Number &&
                 reopened.InspectParentTree(0).Associations.All(slot => slot.Status == "matched"),
                 "Verified tagged-page output lost its logical order or ParentTree associations.");
@@ -706,6 +716,12 @@ namespace Pagivault.Windows
             Require(box != null && Math.Abs(box.X - 80f / 300) < .001 && Math.Abs(box.Y - 30f / 260) < .001,
                 "The authored image overlay lost intrinsic crop or rotation.");
             Console.WriteLine("Authored page order passed scoped text and image geometry, draft reorder, undo, redo and verified reopening.");
+        }
+
+        private static void RequireBlueFigure(Bitmap raster, AutoTagBounds box, string error)
+        {
+            var pixel = raster.GetPixel((int)((box.X + box.Width / 2) * raster.Width), (int)((box.Y + box.Height / 2) * raster.Height));
+            Require(Math.Abs(pixel.R - 0x25) < 8 && Math.Abs(pixel.G - 0x63) < 8 && Math.Abs(pixel.B - 0xa0) < 8, error);
         }
 
         private static byte[] AutoTagFixture(string first, string second, bool rtl = false, string shared = "% shared blank stream\n")
