@@ -19,9 +19,21 @@ namespace Pagivault.Windows
         public string[] Notes { get; set; }
     }
 
+    internal sealed class SpeechPreviewData
+    {
+        internal const int CharacterLimit = 24000;
+        public int? Page { get; set; }
+        public string Language { get; set; }
+        public string Text { get; set; }
+        public bool Truncated { get; set; }
+    }
+
     internal sealed class SemanticPreview
     {
-        private const int Limit = 2 * 1024 * 1024;
+        internal const int Limit = 2 * 1024 * 1024;
+        internal const string Doctype = "<!doctype html>\n";
+        internal const string Metadata = "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" " +
+            "content=\"default-src 'none'; base-uri 'none'; form-action 'none'\">";
         internal const string Notice = "Tagged reading-order preview. Review the PDF and test with assistive technology to assess accessibility.";
         private readonly ClassicPdf pdf;
         private readonly TaggedTextReader reader;
@@ -29,15 +41,23 @@ namespace Pagivault.Windows
         private readonly StringBuilder html = new StringBuilder();
         private readonly StringBuilder reading = new StringBuilder();
         private readonly SortedSet<string> notes = new SortedSet<string>(StringComparer.Ordinal);
+        private readonly int? speechPage;
+        private readonly HashSet<int> speechTags;
         private Dictionary<string, PdfValue> ids;
         private HashSet<string> duplicateIds;
         private bool readIds;
 
-        private SemanticPreview(ClassicPdf pdf)
+        private SemanticPreview(ClassicPdf pdf, int? speechPage = null)
         {
             this.pdf = pdf;
+            this.speechPage = speechPage;
             reader = new TaggedTextReader(pdf);
             tags = PdfEdits.Flatten(pdf.Tags).ToDictionary(tag => tag.Reference.Number);
+            if (speechPage >= 0)
+            {
+                speechTags = new HashSet<int>();
+                foreach (var root in pdf.Tags) AddSpeechBranch(root, speechPage.Value, speechTags);
+            }
         }
 
         internal static SemanticPreviewData Build(ClassicPdf pdf)
@@ -45,6 +65,34 @@ namespace Pagivault.Windows
             if (pdf.Tags.Count == 0) throw new InvalidDataException("A semantic preview requires a resolved PDF structure tree.");
             if (pdf.Pages.Count > 500) throw new InvalidDataException("Semantic preview supports up to 500 pages.");
             return new SemanticPreview(pdf).Build();
+        }
+
+        internal static SpeechPreviewData Speech(ClassicPdf pdf, int page)
+        {
+            if (page < -1 || page >= pdf.Pages.Count) throw new InvalidDataException("Choose an existing page.");
+            if (pdf.Tags.Count == 0) throw new InvalidDataException("Read aloud requires a resolved PDF structure tree.");
+            if (page < 0 && pdf.Pages.Count > 500)
+                throw new InvalidDataException("Whole-document read aloud supports up to 500 pages. Choose the current page.");
+
+            var preview = new SemanticPreview(pdf, page);
+            foreach (var root in pdf.Tags) preview.Render(root, 0);
+            var result = new SpeechPreviewData { Page = page < 0 ? (int?)null : page + 1,
+                Truncated = preview.reading.Length > SpeechPreviewData.CharacterLimit };
+            int end = Math.Min(preview.reading.Length, SpeechPreviewData.CharacterLimit);
+            if (result.Truncated && char.IsHighSurrogate(preview.reading[end - 1])) end--;
+            result.Text = preview.reading.ToString(0, end).Trim();
+            string language = DocumentAnalysis.Text(pdf.Catalog.Get("Lang"));
+            if (language != null && language.Length <= 64 && Regex.IsMatch(language, @"\A[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*\z"))
+                result.Language = language;
+            return result;
+        }
+
+        private static bool AddSpeechBranch(PdfTag tag, int page, HashSet<int> included)
+        {
+            bool relevant = tag.Page == page;
+            foreach (var child in tag.Children) relevant |= AddSpeechBranch(child, page, included);
+            if (relevant) included.Add(tag.Reference.Number);
+            return relevant;
         }
 
         internal static Task Save(string path, SemanticPreviewData preview, CancellationToken cancellation)
@@ -67,11 +115,10 @@ namespace Pagivault.Windows
             string title = DocumentAnalysis.Title(pdf);
             string lang = DocumentAnalysis.Text(pdf.Catalog.Get("Lang"));
             if (string.IsNullOrWhiteSpace(title)) title = "PDF semantic preview";
-            Html("<!doctype html>\n<html");
+            Html(Doctype + "<html");
             if (lang != null && Regex.IsMatch(lang, @"\A[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*\z"))
                 Html(" lang=\"" + lang + "\"");
-            Html("><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" " +
-                "content=\"default-src 'none'; base-uri 'none'; form-action 'none'\"><title>");
+            Html("><head>" + Metadata + "<title>");
             Text(title);
             Html("</title></head><body><main>\n");
             foreach (var tag in pdf.Tags) Render(tag, 0);
@@ -90,6 +137,7 @@ namespace Pagivault.Windows
 
         private void Render(PdfTag tag, int depth)
         {
+            if (speechTags != null && !speechTags.Contains(tag.Reference.Number)) return;
             switch (tag.Role)
             {
                 case "Document":
@@ -335,11 +383,19 @@ namespace Pagivault.Windows
             string scope = DocumentAnalysis.HeaderScope(pdf, tag);
             if (scope == "Row" || scope == "Column") Html(scope == "Row" ? " scope=\"row\"" : " scope=\"col\"");
             if (scope == "Both") notes.Add("A PDF header has Both scope. Review its HTML header relationships.");
-            string associated = Associations(tag, headers);
+            var linkedHeaders = Associations(tag, headers);
+            string associated = linkedHeaders == null ? null : string.Join(" ", linkedHeaders.Select(HeaderId));
             if (!string.IsNullOrEmpty(associated)) Html(" headers=\"" + associated + "\"");
             Html(">");
-            Line(tag, "row " + cell.Row + ", column " + cell.Column +
-                (associated == null ? "" : ", headers " + associated), depth + 1);
+            string context = "row " + cell.Row + ", column " + cell.Column;
+            if (speechPage.HasValue && linkedHeaders != null)
+            {
+                var labels = linkedHeaders.Select(header => string.Join(" ", PdfEdits.Flatten(new[] { tags[header.Number] })
+                    .Select(ReadText).Where(value => !string.IsNullOrWhiteSpace(value)))).Where(value => value.Length != 0).ToArray();
+                if (labels.Length != 0) context += ", headers " + string.Join(", ", labels);
+            }
+            else if (associated != null) context += ", headers " + associated;
+            Line(tag, context, depth + 1);
             RenderContents(tag, depth + 2);
             Html("</" + element + ">");
         }
@@ -354,7 +410,7 @@ namespace Pagivault.Windows
             }
         }
 
-        private string Associations(PdfTag cell, Dictionary<int, TableCellPosition> headers)
+        private TableCellPosition[] Associations(PdfTag cell, Dictionary<int, TableCellPosition> headers)
         {
             var list = DocumentAnalysis.TableAttribute(pdf, cell, "Headers");
             if (list == null) return null;
@@ -371,7 +427,7 @@ namespace Pagivault.Windows
                 }
                 if (ids == null || duplicateIds == null || list.Items == null || list.Items.Count > 64)
                     throw new InvalidDataException("Unsupported header identifier list.");
-                var result = new List<string>();
+                var result = new List<TableCellPosition>();
                 foreach (var item in list.Items)
                 {
                     string key = PdfNameTree.ByteKey(item);
@@ -381,9 +437,9 @@ namespace Pagivault.Windows
                         ClassicPdf.Same(reference, cell.Reference) || !headers.TryGetValue(reference.Number, out header) ||
                         header.Generation != reference.Generation || PdfNameTree.ByteKey(pdf.Resolve(reference).Get("ID")) != key)
                         throw new InvalidDataException("Unresolved header identifier.");
-                    result.Add(HeaderId(header));
+                    if (!result.Contains(header)) result.Add(header);
                 }
-                return string.Join(" ", result.Distinct(StringComparer.Ordinal));
+                return result.ToArray();
             }
             catch (InvalidDataException)
             {
@@ -394,6 +450,7 @@ namespace Pagivault.Windows
 
         private string ReadText(PdfTag tag)
         {
+            if (speechPage >= 0 && tag.Page != speechPage.Value) return null;
             string text = reader.Read(tag);
             if (string.IsNullOrWhiteSpace(text) && tag.ClaimedMcid.HasValue)
                 notes.Add("Some marked-content text could not be recovered.");
@@ -402,6 +459,13 @@ namespace Pagivault.Windows
 
         private void Line(PdfTag tag, string content, int depth)
         {
+            if (speechPage.HasValue)
+            {
+                if (speechPage >= 0 && tag.Page != speechPage.Value) return;
+                string clean = DocumentExport.Clean(content);
+                AppendReading(clean + Environment.NewLine);
+                return;
+            }
             reading.Append(' ', Math.Min(depth, 48) * 2).Append('/').Append(DocumentExport.Clean(tag.Role))
                 .Append("  ").Append(DocumentAnalysis.ObjectLabel(tag.Reference));
             if (tag.Page >= 0) reading.Append("  Page ").Append(tag.Page + 1);
@@ -412,11 +476,14 @@ namespace Pagivault.Windows
         private void AppendReading(string value)
         {
             reading.Append(value);
-            if (reading.Length > Limit) throw new InvalidDataException("The reading-order preview exceeds its output budget.");
+            if (reading.Length > Limit) throw new InvalidDataException(speechPage.HasValue
+                ? "The speech preview exceeds its output budget. Try the current page."
+                : "The reading-order preview exceeds its output budget.");
         }
-        private void Text(string value) { Html(WebUtility.HtmlEncode(DocumentExport.Clean(value))); }
+        private void Text(string value) { if (!speechPage.HasValue) Html(WebUtility.HtmlEncode(DocumentExport.Clean(value))); }
         private void Html(string value)
         {
+            if (speechPage.HasValue) return;
             html.Append(value);
             if (html.Length > Limit) throw new InvalidDataException("The semantic HTML exceeds its output budget.");
         }

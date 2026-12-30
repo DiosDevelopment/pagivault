@@ -41,6 +41,7 @@ namespace Pagivault.Windows
             await TestAutoTagRoles(output);
             await TestAutoTagGeometry(output);
             await TestTaggedPageOrder(output);
+            await TestSpeechPreview(output);
             await TestPublicationTools(output);
             await TestViewingFallback(output);
             Console.WriteLine("Standalone checks passed: classic and compressed PDF workflows, page markup, five export formats, reporting, local classification, and EOF repair.");
@@ -451,6 +452,62 @@ namespace Pagivault.Windows
             var broken = source.Incremental(new Dictionary<int, string> { { 7, MarkedStream(details + "0 0 5 5 re f\n", inner) } });
             Require(!new AutoTag(new ClassicPdf(broken)).Report.CanApply, "Unsupported paint in native Forms did not block publication.");
             Console.WriteLine("Native Form tagging passed nested and reused placement ownership, preserved artifacts, and tagged text export.");
+            TestFormReadingOrder(reopened);
+        }
+
+        private static void TestFormReadingOrder(ClassicPdf pdf)
+        {
+            var regions = TaggedPageOrder.Read(pdf, 0).Regions;
+            var allFigures = regions.Where(region => region.Role == "Figure").ToArray();
+            var nested = regions.Where(region => region.Text == "First Form line").ToArray();
+            Require(nested.Length == 2 && nested.All(region => region.Bounds != null) &&
+                nested[0].Bounds.Y < nested[1].Bounds.Y && TaggedPageOrder.Read(pdf, 1).Regions.All(region => region.Bounds != null),
+                "Authored Form reading order did not locate separate nested placements across pages.");
+            Require(allFigures.Length == 2 && allFigures.All(region => region.Bounds != null) &&
+                Math.Abs(allFigures[0].Bounds.X - 160.5 / 340) < .00001 &&
+                Math.Abs(allFigures[0].Bounds.Y - 146.3 / 440) < .00001 &&
+                Math.Abs(allFigures[0].Bounds.Width - 9.9 / 340) < .00001 &&
+                Math.Abs(allFigures[0].Bounds.Height - 7.2 / 440) < .00001,
+                "The authored Form figure did not compose both invocation transforms and the Form matrix.");
+
+            var tags = PdfEdits.Flatten(pdf.Tags).ToArray();
+            var heading = tags.Single(tag => tag.Reference.Number == regions.First(region => region.Text == "Panel heading").Number);
+            var nestedTag = tags.Single(tag => tag.Reference.Number == nested[0].Number);
+            var firstPage = pdf.Resolve(pdf.Pages[0]);
+            var firstContents = firstPage.Get("Contents");
+            var xobjects = pdf.Dereference(pdf.InheritedPageResources(0).Get("XObject"));
+            var alias = xobjects.Entries.Single(pair => ClassicPdf.Same(pair.Value, heading.FormStream)).Key;
+            string paint = PdfSyntax.Bytes.GetString(pdf.PageContentBytes(0));
+            var repeated = new ClassicPdf(pdf.Incremental(new Dictionary<int, string> {
+                { firstContents.Number, TestStream(paint + "q 1 0 0 1 10 10 cm /" + alias + " Do Q\n") }
+            }));
+            var ambiguous = TaggedPageOrder.Read(repeated, 0).Regions;
+            Require(ambiguous.Single(region => region.Number == heading.Reference.Number).Bounds == null &&
+                ambiguous.Single(region => region.Number == nestedTag.Reference.Number).Bounds == null &&
+                ambiguous.Single(region => region.Number == nested[1].Number).Bounds != null,
+                "A repeated ancestor gave one of its Form descendants an ambiguous outline.");
+            var ordered = ReadingOrderComparison.Read(pdf, 0);
+            var reused = ReadingOrderComparison.Read(repeated, 0);
+            Require(!ordered.ContentOrderDiffers && ordered.Rows.All(row => row.Content == row.Logical) &&
+                !reused.Rows.Single(row => row.Tag.Number == nested[0].Number).Content.HasValue &&
+                reused.Rows.Single(row => row.Tag.Number == nested[1].Number).Content.HasValue,
+                "The comparison did not expand unique calls at their operator offsets or exclude an ambiguous nested placement.");
+
+            var form = pdf.Resolve(nestedTag.FormStream);
+            string formPaint = PdfSyntax.Bytes.GetString(pdf.DecodedStream(nestedTag.FormStream, 4096));
+            foreach (var wrong in new[] {
+                pdf.Replace(form, "StructParents", "999"), pdf.Replace(form, "BBox", "[0 0 4 4]")
+            })
+            {
+                var missing = new ClassicPdf(pdf.Incremental(new Dictionary<int, string> {
+                    { nestedTag.FormStream.Number, wrong + "\nstream\n" + formPaint + "\nendstream" }
+                }));
+                var incomplete = TaggedPageOrder.Read(missing, 0).Regions;
+                Require(incomplete.Single(region => region.Number == nestedTag.Reference.Number).Bounds == null &&
+                    incomplete.Single(region => region.Number == nested[1].Number).Bounds != null,
+                    "Unowned or clipped Form content did not remain listed independently of located tags.");
+            }
+            Console.WriteLine("Authored Form overlays passed composed transforms, multiple pages, clipping, owner checks and ambiguous ancestor reuse.");
         }
 
         private static async Task TestAutoTagOrder(string output)
@@ -690,6 +747,10 @@ namespace Pagivault.Windows
                 Require(moved.Item2.Size == rasterSize, "Draft order changed the rendered page size.");
                 RequireBlueFigure(moved.Item2, figure.Bounds, "Draft reading-order raster lost the source figure.");
             }
+            var draftComparison = WorkerWire.Deserialize<ReadingOrderComparison>(
+                await document.Text("compare-reading-order", token));
+            Require(draftComparison.Rows.Last().Tag.Number == heading.Number && draftComparison.Rows.Last().Content == 1 &&
+                draftComparison.Rows.Last().VisualInversions > 0, "The order comparison did not use the current structure draft.");
             await document.ChangeHistory(false, token);
             var undo = await document.ReadTaggedOrderPage(0, token);
             using (undo.Item2) Require(undo.Item1.Regions.First().Number == heading.Number, "Undo did not restore the authored overlay order.");
@@ -707,6 +768,18 @@ namespace Pagivault.Windows
             Require(copy.Take(original.Length).SequenceEqual(original) && TaggedPageOrder.Read(reopened, 0).Regions.Last().Number == heading.Number &&
                 reopened.InspectParentTree(0).Associations.All(slot => slot.Status == "matched"),
                 "Verified tagged-page output lost its logical order or ParentTree associations.");
+            var comparison = ReadingOrderComparison.Read(reopened, 0);
+            var movedHeading = comparison.Rows.Last();
+            Require(comparison.ContentOrderDiffers && movedHeading.Tag.Number == heading.Number && movedHeading.Content == 1 &&
+                movedHeading.Visual == 1 && movedHeading.VisualInversions == comparison.Rows.Length - 1,
+                "Logical-only reordering changed the content or visual ranks or failed to identify the displaced heading.");
+            var columns = ReadingOrderComparison.Read(originalPdf, 1);
+            var rightColumn = columns.Rows.Single(row => row.Tag.Text == "Right column line 1");
+            Require(columns.VisualLayout == "two-columns" && columns.ContentOrderDiffers &&
+                rightColumn.Logical == 5 && rightColumn.Content == 2 && rightColumn.Visual == 5 &&
+                columns.Rows.All(row => row.VisualInversions == 0),
+                "Interleaved column paint created a false visual-order warning.");
+            Console.WriteLine("Reading-order comparison passed reordered headings, aligned rows and interleaved two-column paint.");
 
             var rotated = await SandboxDocument.Open(ClassicPdf.ReadFile(Path.Combine(output, "auto-tag-geometry.pdf")), token);
             var review = await rotated.PreviewAutoTags(token);
@@ -722,6 +795,66 @@ namespace Pagivault.Windows
         {
             var pixel = raster.GetPixel((int)((box.X + box.Width / 2) * raster.Width), (int)((box.Y + box.Height / 2) * raster.Height));
             Require(Math.Abs(pixel.R - 0x25) < 8 && Math.Abs(pixel.G - 0x63) < 8 && Math.Abs(pixel.B - 0xa0) < 8, error);
+        }
+
+        private static async Task TestSpeechPreview(string output)
+        {
+            var token = CancellationToken.None;
+            var semanticBytes = ClassicPdf.ReadFile(Path.Combine(output, "semantic-preview.pdf"));
+            var semantic = await SandboxDocument.Open(semanticBytes, token);
+            var html = (await semantic.ReadSemantics(token)).Html;
+            var presentation = SemanticHtmlDialog.Prepare(html, false);
+            Require(presentation.Contains("headers=\"pdf-h-15-0\"") && presentation.Contains("&lt;img") &&
+                presentation.Contains("pagivault-semantic-content"), "The HTML preview lost semantic markup or literal text.");
+            foreach (var invalid in new[] {
+                html.Replace("<main>", "<main src=\"external\">"),
+                html.Replace("<main>", "<main><iframe></iframe>"),
+                html.Replace("<main>", "<main><?foreign data?>")
+            })
+            {
+                bool refused = false;
+                try { SemanticHtmlDialog.Prepare(invalid, false); }
+                catch (InvalidDataException) { refused = true; }
+                Require(refused, "The semantic preview accepted markup outside its passive element and attribute rules.");
+            }
+            var labels = await semantic.ReadSpeechPreview(0, token);
+            Require(labels.Page == 1 && !labels.Truncated &&
+                labels.Text.Contains("<img src=x onerror=alert>") && labels.Text.Contains("Sample display label") &&
+                labels.Text.Contains("row 2, column 1, headers Group") && !labels.Text.Contains("pdf-h-") &&
+                !labels.Text.Contains("PRIVATE FIELD VALUE"),
+                "Speech text did not preserve literal text and semantic labels or disclosed form values.");
+
+            var path = Path.Combine(output, "auto-tag-verified.pdf");
+            var bytes = ClassicPdf.ReadFile(path);
+            var doc = await SandboxDocument.Open(bytes, token);
+            var first = await doc.ReadSpeechPreview(0, token);
+            var second = await doc.ReadSpeechPreview(1, token);
+            var whole = await doc.ReadSpeechPreview(-1, token);
+            Require(first.Text.StartsWith("Quarterly notes") && !first.Text.Contains("Right column line 1") &&
+                second.Page == 2 && second.Text.StartsWith("Left column line 1") && !second.Text.Contains("Quarterly notes") &&
+                !whole.Page.HasValue && whole.Text.Contains("Quarterly notes") && whole.Text.Contains("Right column line 1"),
+                "The speech preview did not constrain the requested page or preserve logical column order.");
+            var reopened = await SandboxDocument.Open(ClassicPdf.ReadFile(Path.Combine(output, "tagged-page-reordered.pdf")), token);
+            var reordered = await reopened.ReadSpeechPreview(0, token);
+            Require(reordered.Text.EndsWith("Quarterly notes") && reordered.Text.IndexOf("Quarterly notes", StringComparison.Ordinal) > 0 &&
+                File.ReadAllBytes(path).SequenceEqual(bytes), "Reordered speech did not preserve its verified logical sequence.");
+
+            var pdf = new ClassicPdf(bytes);
+            var heading = PdfEdits.Flatten(pdf.Tags).Single(tag => tag.Page == 0 && tag.Role == "H1");
+            string prolonged = string.Join(" ", Enumerable.Repeat("The publication proof is ready for a detailed review.", 280));
+            File.WriteAllBytes(Path.Combine(output, "long-speech-preview.pdf"), pdf.Incremental(new Dictionary<int, string> {
+                { heading.Reference.Number, pdf.Replace(heading.Dictionary, "ActualText", "(" + prolonged + ")") }
+            }));
+            string boundary = "FEFF" + BitConverter.ToString(Encoding.BigEndianUnicode.GetBytes(
+                new string('a', SpeechPreviewData.CharacterLimit - 1) + "\U0001F4D6" + "remaining text")).Replace("-", "");
+            var oversized = pdf.Incremental(new Dictionary<int, string> {
+                { heading.Reference.Number, pdf.Replace(heading.Dictionary, "ActualText", "<" + boundary + ">") }
+            });
+            File.WriteAllBytes(Path.Combine(output, "limited-speech-preview.pdf"), oversized);
+            var limited = SemanticPreview.Speech(new ClassicPdf(oversized), 0);
+            Require(limited.Truncated && limited.Text.Length == SpeechPreviewData.CharacterLimit - 1 &&
+                limited.Text.All(character => character == 'a'), "The preview limit emitted an incomplete Unicode character.");
+            Console.WriteLine("Speech preview passed scoped pages, reading order, literal text, semantic labels and Unicode length limits.");
         }
 
         private static byte[] AutoTagFixture(string first, string second, bool rtl = false, string shared = "% shared blank stream\n")

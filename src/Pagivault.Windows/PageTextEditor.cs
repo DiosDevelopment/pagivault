@@ -71,7 +71,7 @@ namespace Pagivault.Windows
             this.scope = scope;
             this.formClip = formClip;
             this.mapMarked = mapMarked;
-            planTags = scope != null;
+            planTags = scope != null && !mapMarked;
             bool positioned = planTags || mapMarked;
             if (page < 0 || page >= source.Pages.Count) throw new InvalidDataException("Choose an existing PDF page.");
             try
@@ -100,13 +100,13 @@ namespace Pagivault.Windows
                 leftEdge = box[0]; bottomEdge = box[1];
                 double width = box[2] - leftEdge, height = box[3] - bottomEdge;
                 if (!(width > 0 && width <= 14400 && height > 0 && height <= 14400)) return;
-                if (planTags) resources = scope.Resources;
+                if (scope != null) resources = scope.Resources;
                 var fonts = resources == null ? null : source.Dereference(resources.Get("Font"));
                 if (!positioned && (fonts == null || fonts.Entries == null)) return;
-                content = planTags ? scope.Content : source.PageContentBytes(page);
+                content = scope != null ? scope.Content : source.PageContentBytes(page);
                 if (content != null) Scan(fonts, width, height, resources, formTransform ?? Transform.Identity);
             }
-            catch (InvalidDataException) { lines.Clear(); figures.Clear(); foreignMarks = true; }
+            catch (InvalidDataException) { lines.Clear(); figures.Clear(); FormPlacements.Clear(); foreignMarks = true; }
         }
 
         internal bool HasForeignMarks { get { return foreignMarks; } }
@@ -201,7 +201,9 @@ namespace Pagivault.Windows
         {
             var xobjects = (planTags || mapMarked) && resources != null ? source.Dereference(resources.Get("XObject")) : null;
             var blocked = new HashSet<int>(PdfEdits.Flatten(source.Tags).Where(tag => tag.Page == page &&
-                tag.Dictionary.Get("ActualText") != null && tag.Mcid >= 0).Select(tag => tag.Mcid));
+                tag.Dictionary.Get("ActualText") != null &&
+                (formClip.HasValue && mapMarked ? ClassicPdf.Same(tag.FormStream, scope.Reference) : tag.Mcid >= 0))
+                .Select(tag => formClip.HasValue && mapMarked ? tag.FormMcid : tag.Mcid));
             var syntax = new PdfSyntax(content, 0, content.Length);
             var operands = new List<PdfValue>();
             var graphics = new Stack<TextState>();
@@ -281,6 +283,7 @@ namespace Pagivault.Windows
                         var mcid = property == null ? null : property.Get("MCID");
                         if (mapMarked && line != null) finish();
                         marked.Push((marked.Count > 0 && marked.Peek()) || operands[0].IsName("Artifact") ||
+                            (mapMarked && operands[0].IsName("OC")) ||
                             (property != null && (property.Entries == null || property.Get("ActualText") != null)) ||
                             (mcid != null && blocked.Contains(mcid.Integer())));
                         if (planTags && !operands[0].IsName("Artifact")) foreignMarks = true;
@@ -404,11 +407,14 @@ namespace Pagivault.Windows
                     case "Do":
                         capture(value.Start);
                         if (line != null) { eligible = false; independent = false; }
+                        else if (mapMarked && scope != null && marked.Count == 0 && !state.ExternalGraphics &&
+                            state.Supported && state.Horizontal == 100 && state.Leading == 0 && scope.FormSites.ContainsKey(value.Start))
+                            FormPlacements.Add(value.Start, new FormPlacement { Name = operands[0], Canvas = state.Canvas });
                         else if (mapMarked && markedPaint.ContainsKey(value.Start) && !state.ExternalGraphics &&
                             xobjects != null && operands.Count == 1 && operands[0].Kind == "name")
                         {
                             var image = source.Dereference(xobjects.Get(operands[0].Text));
-                            if (image != null && image.Get("OC") == null && ClassicPdf.Named(image.Get("Subtype"), "Image"))
+                            if (image != null && image.Get("OC") == null && image.Get("OPI") == null && ClassicPdf.Named(image.Get("Subtype"), "Image"))
                                 AddTagFigure(state.Canvas, width, height, operands[0].Start, value.Start, value.End);
                         }
                         else if (planTags && marked.Count == 0 && xobjects != null && operands.Count == 1 && operands[0].Kind == "name")

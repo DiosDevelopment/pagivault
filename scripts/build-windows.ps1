@@ -13,8 +13,10 @@ $winmd = Get-ChildItem $sdkMetadata -Recurse -Filter Windows.winmd |
     Select-Object -First 1 -ExpandProperty FullName
 $projection = Get-ChildItem (Join-Path $env:WINDIR 'Microsoft.NET\assembly\GAC_MSIL\System.Runtime.WindowsRuntime') -Recurse -Filter System.Runtime.WindowsRuntime.dll |
     Select-Object -First 1 -ExpandProperty FullName
-if (!(Test-Path -LiteralPath $compiler) -or !$projection -or !$winmd) {
-    throw 'The Windows .NET Framework compiler, WinRT projection and Windows SDK metadata are required to build.'
+$speech = Get-ChildItem (Join-Path $env:WINDIR 'Microsoft.NET\assembly\GAC_MSIL\System.Speech') -Recurse -Filter System.Speech.dll -ErrorAction SilentlyContinue |
+    Select-Object -First 1 -ExpandProperty FullName
+if (!(Test-Path -LiteralPath $compiler) -or !$projection -or !$winmd -or !$speech) {
+    throw 'The Windows .NET Framework compiler and speech assembly, WinRT projection, and Windows SDK metadata are required to build.'
 }
 
 $packageDirectory = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $root 'dist' }
@@ -27,7 +29,7 @@ $target = if ($Console) { '/target:exe' } else { '/target:winexe' }
 $sources = Get-ChildItem (Join-Path $root 'src\Pagivault.Windows') -Filter *.cs | Select-Object -ExpandProperty FullName
 $license = Join-Path $root 'LICENSE'
 $manifest = Join-Path $root 'src\Pagivault.Windows\app.manifest'
-$references = @("/reference:$projection", "/reference:$framework\System.Runtime.dll",
+$references = @("/reference:$projection", "/reference:$speech", "/reference:$framework\System.Runtime.dll",
                 "/reference:$framework\System.Web.Extensions.dll", "/reference:$framework\System.IO.Compression.dll", "/reference:$winmd")
 & $compiler /nologo /optimize+ /warnaserror+ "/platform:$Architecture" $target "/out:$output" @references "/win32manifest:$manifest" "/resource:$license,Pagivault.License" @sources
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

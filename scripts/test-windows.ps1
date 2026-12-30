@@ -55,6 +55,16 @@ if ($tiffInfo.Frames.Count -ne 2 -or $tiffInfo.Frames[1].DpiX -ne 254 -or !$plac
 }
 
 $autoTagSource = Join-Path $output 'auto-tag-source.pdf'
+$authoredOrderSource = Join-Path $output 'auto-tag-verified.pdf'
+$agreedOrder = Invoke-JsonCommand 0 @('compare-reading-order', $authoredOrderSource, '1')
+$columnOrder = Invoke-JsonCommand 1 @('compare-reading-order', $authoredOrderSource, '2')
+$reordered = Invoke-JsonCommand 1 @('compare-reading-order', (Join-Path $output 'tagged-page-reordered.pdf'), '1')
+$untaggedOrder = Invoke-JsonCommand 1 @('compare-reading-order', $autoTagSource, '1')
+if (!$agreedOrder.ContentOrderAvailable -or $agreedOrder.Rows[0].Visual -ne 1 -or
+    !$columnOrder.ContentOrderDiffers -or $columnOrder.VisualLayout -ne 'two-columns' -or
+    $columnOrder.Rows[4].Content -ne 2 -or $columnOrder.Rows[4].Visual -ne 5 -or
+    $reordered.Rows[-1].Tag.Text -ne 'Quarterly notes' -or $reordered.Rows[-1].VisualInversions -lt 1 -or
+    $untaggedOrder.Rows.Count -ne 0) { throw 'CLI reading-order comparison lost ranks, differences or empty-page coverage.' }
 $autoTagTarget = Join-Path $output 'auto-tag-cli.pdf'
 $autoTagRefused = Join-Path $output 'auto-tag-cli-refused.pdf'
 $autoTagBefore = (Get-FileHash -LiteralPath $autoTagSource).Hash
@@ -850,6 +860,14 @@ $semanticSource = Join-Path $output 'semantic-preview.pdf'
 $semanticHtml = Join-Path $output 'semantic-preview.html'
 $semanticSourceHash = (Get-FileHash -LiteralPath $semanticSource).Hash
 $semantic = Invoke-JsonCommand 0 @('semantic-preview', $semanticSource)
+$speech = Invoke-JsonCommand 0 @('speech-preview', $semanticSource, '1')
+$wholeSpeech = Invoke-JsonCommand 0 @('speech-preview', (Join-Path $output 'auto-tag-verified.pdf'))
+$limitedSpeech = Invoke-JsonCommand 1 @('speech-preview', (Join-Path $output 'limited-speech-preview.pdf'), '1')
+if ($speech.Page -ne 1 -or $speech.Truncated -or $speech.Text -notmatch 'Sample display label' -or
+    $speech.Text -match 'PRIVATE FIELD VALUE|pdf-h-' -or $null -ne $wholeSpeech.Page -or
+    $wholeSpeech.Text -notmatch 'Right column line 1' -or !$limitedSpeech.Truncated -or $limitedSpeech.Text.Length -ne 23999) {
+    throw 'CLI speech preview lost its scope, accessible labels or Unicode length limit.'
+}
 $semanticSaved = Invoke-JsonCommand 0 @('export-semantic-html', $semanticSource, $semanticHtml)
 $semanticBody = Get-Content -LiteralPath $semanticHtml -Encoding UTF8 -Raw
 if ($semanticSaved.status -ne 'exported' -or $semanticBody -notmatch '<h3>Test Methodology</h3>' -or
@@ -905,6 +923,8 @@ $ErrorActionPreference = 'Continue'
 try {
     & $exe semantic-preview $linearized 2>$null
     if ($LASTEXITCODE -ne 2) { throw 'The semantic preview accepted an untagged PDF.' }
+    & $exe speech-preview $linearized 2>$null
+    if ($LASTEXITCODE -ne 2) { throw 'The speech preview accepted an untagged PDF.' }
     $semanticHash = (Get-FileHash -LiteralPath $semanticHtml).Hash
     & $exe export-semantic-html $semanticSource $semanticHtml 2>$null
     if ($LASTEXITCODE -ne 2 -or (Get-FileHash -LiteralPath $semanticHtml).Hash -ne $semanticHash) {

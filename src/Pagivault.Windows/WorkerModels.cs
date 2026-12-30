@@ -648,6 +648,13 @@ namespace Pagivault.Windows
             return WorkerWire.Request<SemanticPreviewData>("semantic-preview", Current(), source, null, cancellation);
         }
 
+        internal Task<SpeechPreviewData> ReadSpeechPreview(int page, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Page = page;
+            return WorkerWire.Request<SpeechPreviewData>("speech-preview", request, source, null, cancellation);
+        }
+
         internal async Task Save(string destination, CancellationToken cancellation)
         {
             await Publish("export", Current(), source, destination, cancellation);

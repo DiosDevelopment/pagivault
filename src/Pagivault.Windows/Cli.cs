@@ -18,7 +18,7 @@ namespace Pagivault.Windows
                 "text-areas", "replace-text", "ocr-text", "replace-ocr-text", "make-ocr-copy", "searchable-ocr", "auto-tag-preview", "auto-tag", "objects", "object",
                 "compare-findings", "set-heading-level", "set-header-scope", "table-grid", "set-cell-span", "parent-tree", "form-owners", "annotation-owners", "marked-content", "repair-parent-owner", "repair-form-owner", "repair-annotation-owner",
                 "move-tag", "reparent-tag", "wrap-tag", "unwrap-tag", "set-cell-headers", "set-heading-levels", "orphan-tags", "associate-link-annotation", "move-link-annotation",
-                "set-link-alt", "set-link-description", "annotation-order", "set-tab-order", "move-annotation-tab", "form-accessibility", "repair-widget-association", "find-tag-type", "validate-profile", "semantic-preview", "tagged-order-page", "export-semantic-html", "export-table", "--help" }.Contains(command);
+                "set-link-alt", "set-link-description", "annotation-order", "set-tab-order", "move-annotation-tab", "form-accessibility", "repair-widget-association", "find-tag-type", "validate-profile", "semantic-preview", "speech-preview", "tagged-order-page", "compare-reading-order", "export-semantic-html", "export-table", "--help" }.Contains(command);
         }
 
         internal static string Json(object value)
@@ -70,8 +70,10 @@ namespace Pagivault.Windows
             Console.WriteLine("       Pagivault-Cli validate <file.pdf> --output <report.json|report.md|report.html>");
             Console.WriteLine("       Pagivault-Cli validate-profile <file.pdf> <policy.json>");
             Console.WriteLine("       Pagivault-Cli semantic-preview <file.pdf>");
+            Console.WriteLine("       Pagivault-Cli speech-preview <file.pdf> [page]");
             Console.WriteLine("       Pagivault-Cli export-semantic-html <file.pdf> <new.html>");
             Console.WriteLine("       Pagivault-Cli tagged-order-page <file.pdf> <page>");
+            Console.WriteLine("       Pagivault-Cli compare-reading-order <file.pdf> <page>");
             Console.WriteLine("       Pagivault-Cli export <file.pdf> <new.png|jpg|txt|html|docx> [--page N]");
             Console.WriteLine("       Pagivault-Cli mark <file.pdf> <new.pdf> --page N --note X Y \"text\" | --box X Y WIDTH HEIGHT");
             Console.WriteLine("       Mark coordinates are percentages from the top-left of the page.");
@@ -347,6 +349,20 @@ namespace Pagivault.Windows
                             new WorkerRequest { Page = ReadPage(args[2]) }, ReadBytes(args[1]), null, cancellation);
                         Console.WriteLine(Json(pageOrder));
                         return 0;
+                    case "compare-reading-order":
+                        if (args.Length != 3) break;
+                        var orderComparison = await WorkerWire.Request<ReadingOrderComparison>("compare-reading-order",
+                            new WorkerRequest { Page = ReadPage(args[2]) }, ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(orderComparison));
+                        return orderComparison.Truncated || !orderComparison.ContentOrderAvailable || orderComparison.ContentOrderDiffers ||
+                            orderComparison.Rows.Length == 0 || orderComparison.Rows.Any(row => row.VisualInversions != 0 || !row.Visual.HasValue ||
+                                !row.Content.HasValue) ? 1 : 0;
+                    case "speech-preview":
+                        if (args.Length != 2 && args.Length != 3) break;
+                        var speech = await WorkerWire.Request<SpeechPreviewData>("speech-preview",
+                            new WorkerRequest { Page = args.Length == 3 ? ReadPage(args[2]) : -1 }, ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(speech));
+                        return speech.Truncated || string.IsNullOrWhiteSpace(speech.Text) ? 1 : 0;
                     case "semantic-preview":
                     case "export-semantic-html":
                         bool semanticExport = args[0] == "export-semantic-html";

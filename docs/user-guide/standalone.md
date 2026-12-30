@@ -129,7 +129,27 @@ Choose **View → Find tag type…** to search exact authored types or mapped ro
 
 Choose **View → Preview tagged reading order** to read the resolved logical structure in the Inspector. The preview identifies tag roles, their PDF objects, and page locations when resolved. Use **View → Go to tagged element** for lists of resolved headings, links, tables, or tagged form fields.
 
-For a rendered view of an already-tagged PDF, choose **View → Review page reading order**. Select a page to see its tags in logical order. Clicking a numbered region selects its entry. Drag between two regions in the same supported structure group, or use **Move earlier** and **Move later** from the list. Each move updates the draft. Use the workbench's **Undo**, **Redo**, or **Save verified copy** after closing the review. Tags without reliable geometry stay in the list with **position unavailable**. This can include Form-stream text and marks whose position cannot be established.
+For a rendered view of an already-tagged PDF, choose **View → Review page reading order**. Select a page to see its tags in logical order. Clicking a numbered region selects its entry. Drag between two regions in the same supported structure group, or use **Move earlier** and **Move later** from the list. Each move updates the draft. Use the workbench's **Undo**, **Redo**, or **Save verified copy** after closing the review.
+
+The viewer can locate supported native text and images inside Form XObjects, including nested Forms with a unique placement on the page and verified marked-content ownership. Tags with uncertain geometry stay in the list as **position unavailable**. Examples include multiply placed Forms, optional layers, unsupported clipping or artwork, and marks with missing or conflicting ownership.
+
+Choose **View → Compare page reading orders** to put three ranks next to each tag on the current page. **Logical** follows the current structure tree, including draft edits. **Content** follows the first recorded paint operation for each matched marked-content sequence in the page streams and uniquely placed Forms. **Visual** uses the located regions to estimate row, aligned-table or two-column flow. It uses the declared right-to-left preference when present.
+
+Use the sort control to inspect a sequence, then choose **Go to tag** to return to its evidence. A visual inversion means two separate regions occur in opposite relative orders in the logical sequence and the visual estimate. The **Inversions** column counts those pairs for each tag. A different content sequence alone is common in multi-column pages. It does not indicate an accessibility defect. A dash indicates an unavailable rank, such as on an empty mark, an ambiguously owned sequence, or a tag without reliable geometry. A rank only describes the reported tags.
+
+The CLI equivalent is `compare-reading-order <pdf> <page>`. With a report, exit code 1 indicates a difference, an empty result, or incomplete coverage. Exit code 2 indicates a command or document error.
+
+### Read tagged text aloud
+
+Choose **View → Read tagged text aloud** to preview the current tagged page or the whole document. The text follows the draft's logical order and includes supported figure descriptions, table header context, and form labels. It omits form values stored in field metadata and link destinations. The dialog displays the exact plain text it will send to the selected Windows desktop voice.
+
+Choose a voice and press **Play**. **Pause**, **Resume**, and **Stop** control the current playback, and closing the dialog ends it. Pagivault uses Microsoft desktop voices already installed in Windows. If none is available, you can still read the preview. The preview is limited to 24,000 characters, and whole-document mode supports up to 500 pages.
+
+The CLI command `speech-preview <pdf> [page]` returns the same plain text and scope in JSON for inspection. Omit the page number for the whole document. Exit code 1 accompanies an empty or truncated preview. The CLI does not play audio.
+
+### Preview semantic HTML in the workbench
+
+Choose **View → Preview semantic HTML** to see the draft's supported headings, lists, figure descriptions, and table relationships in the **Rendered** tab. **HTML source** shows the exact markup that **Export HTML** saves. Link destinations and interactive PDF content stay out of the preview. Windows provides the in-app HTML display. The source tab remains available if that display is unavailable.
 
 Choose **File → Export semantic HTML…** to write the preview as an offline HTML file. For supported tags Pagivault exports numbered headings, paragraphs, lists, figure descriptions and table structure. Table output keeps valid spans, row groups, supported header scope, and same-table header relationships resolved through the PDF identifier tree. Tagged widget labels are available as text. Form values, clickable destinations, figure images, scripts and other interactive content are excluded. Review notes identify downgraded structure and missing evidence. [W3C WAI table guidance](https://www.w3.org/WAI/tutorials/tables/)
 

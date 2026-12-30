@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0
+
+- Added an in-app semantic HTML preview with rendered and source views and export of the same draft.
+- Added local read-aloud for tagged pages and documents using installed Windows desktop voices.
+- Added reading-order overlays for supported native text and images in nested Form XObjects.
+- Added a sortable comparison of logical order, content-stream order, and estimated visual order on the current page.
+- Added per-tag visual inversion counts and navigation to the affected tags in the Inspector.
+
 ## 1.3.2
 
 - Added a document-wide effective image DPI inventory with per-page results and notices for incomplete coverage. The page inspector remains available.

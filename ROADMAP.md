@@ -1,44 +1,37 @@
 # Pagivault roadmap
 
-Pagivault 1.3.1 adds image DPI inspection, chapter bookmarks, and regional OCR. The themes below describe continuing work. See the [changelog](CHANGELOG.md) for shipped features.
+Pagivault 1.4.0 adds semantic HTML preview, local read-aloud, and reading-order comparison. The [changelog](CHANGELOG.md) records shipped features.
 
-1. v1.1 — Accessibility Excellence
+## Release cadence
 
-   Advanced tag editing, table remediation, accessible link review, screen reader preview, reading order, broader standards coverage and reusable remediation templates.
-   Target: accessibility professionals
-2. v1.2 — Developer Workbench
+Push to GitHub and publish a minor feature release after every five verified feature implementations. Count each separately usable capability once after its implementation and verification pass. Documentation, tests, and maintenance fixes do not add to the feature count. A release slice can qualify while its broader checklist item still has work remaining.
 
-   Advanced object debugger, structural diff, content-stream inspection, CLI, CI/CD integrations and MCP server.
-   Target: software developers and GitHub contributors
-3. v1.3 — Document Utilities
+Each release includes Windows x64 and x86 MSI installers and portable ZIPs, SHA-256 checksums, and release notes. Start the next batch once the release and its downloads are verified on GitHub.
 
-   Comprehensive page organization, merging, splitting, compression, conversion, metadata and bookmarks.
-   Target: mainstream users and organic search traffic
-4. v1.4 — Privacy & Trust
+## Version map
 
-   Verified redaction, sanitization, signatures, authenticity inspection and improved document security.
-   Target: legal professionals, businesses and privacy-conscious users
-5. v1.5 — Digitization
+Feature counts below start after 1.3.2. Minor versions track release batches. The full roadmap audit tracks all 683 original checklist items independently.
 
-   Offline OCR, scan cleanup, table extraction, searchable documents and archival conversion.
-   Target: researchers, administrators and archives
-6. v1.6 — Professional Editing
+| Version | Release milestone |
+| --- | --- |
+| **1.3.2** | Current public baseline |
+| **1.4.0** | Features 1–5 |
+| **1.5.0** | Features 6–10 |
+| **1.6.0** | Features 11–15 |
+| **1.7.0** | Features 16–20 |
+| **1.8.0** | Features 21–25 |
+| **1.9.0** | Features 26–30 |
+| **1.10.0** | Features 31–35 |
+| **1.11.0 and later 1.x minors** | Continue advancing the minor number for each batch of five |
+| **2.0.0** | All 683 original items implemented and their acceptance checks verified. This release closes the final batch, including a batch with fewer than five features. |
 
-   Text editing, image editing, forms, annotations and document generation.
-   Target: users seeking commercial PDF editor alternatives
-7. v1.7 — Automation
+## Roadmap workstreams
 
-   Batch processing, workflow builder, hot folders, reusable profiles and headless processing.
-   Target: organizations and professional automation
-8. v1.8 — Local Intelligence
-
-   Local AI, document chat, semantic extraction and intelligent remediation suggestions.
-   Target: privacy-first AI users
-9. v1.9 — Print & Engineering
-
-   Preflight, color management, professional print preparation and specialist PDF workflows.
-   Target: printing and engineering professionals
-10. v2.0 — The Pagivault Platform
-
-    Mature SDK, extension ecosystem, cross-platform distribution and integrated professional workspaces.
-    Target: long-term ecosystem growth
+- **Accessibility** covers tag editing, tables, links, reading order, semantic previews, standards coverage and remediation templates.
+- **Developer tooling** covers object debugging, structural diffs, content-stream inspection, CLI, SDK, integrations and extensions.
+- **Document utilities and editing** cover page organization, conversion, metadata, bookmarks, text and image edits, forms and annotations.
+- **Privacy and trust** cover verified redaction, sanitization, signatures, authenticity inspection and document security.
+- **Digitization and archival** cover offline OCR, scan cleanup, table extraction, searchable documents and archival conversion.
+- **Automation and local intelligence** cover batch work, reusable profiles, hot folders, headless processing, document analysis and remediation suggestions.
+- **Print and engineering** cover preflight, color management, print preparation and specialist workflows.
+- **Workspace and distribution** cover integrated professional workspaces and supported platform packages.

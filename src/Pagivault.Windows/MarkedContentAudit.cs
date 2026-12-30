@@ -43,6 +43,7 @@ namespace Pagivault.Windows
             internal HashSet<int> PaintOffsets;
             internal Dictionary<int, PdfTransform> FigureForms;
             internal Dictionary<int, Scope> FormSites;
+            internal Dictionary<int, int> FirstPaint;
             internal byte[] Content;
             internal PdfValue Resources;
             internal bool ImageOnly, HasImages;
@@ -77,10 +78,17 @@ namespace Pagivault.Windows
         private int bytesRemaining = 8 * StreamLimit;
         private bool complete = true;
 
-        private readonly bool capturePaint;
+        private readonly bool capturePaint, captureGeometry, captureOrder;
 
-        private MarkedContentAudit(ClassicPdf pdf, bool repair, bool capturePaint = false)
-        { this.pdf = pdf; this.repair = repair; this.capturePaint = capturePaint; }
+        private MarkedContentAudit(ClassicPdf pdf, bool repair, bool capturePaint = false, bool captureGeometry = false,
+            bool captureOrder = false)
+        {
+            this.pdf = pdf;
+            this.repair = repair;
+            this.capturePaint = capturePaint;
+            this.captureGeometry = captureGeometry;
+            this.captureOrder = captureOrder;
+        }
 
         internal static Scope ReadTagCoverage(ClassicPdf pdf, int page, out bool complete)
         {
@@ -107,6 +115,13 @@ namespace Pagivault.Windows
             audit.ReadPage(page);
             complete = audit.complete;
             return audit.forms.Values.OrderBy(scope => scope.Reference.Number).ThenBy(scope => scope.Reference.Generation).ToArray();
+        }
+
+        internal static Scope ReadGeometry(ClassicPdf pdf, int page, bool captureOrder = false)
+        {
+            var audit = new MarkedContentAudit(pdf, false, captureGeometry: true, captureOrder: captureOrder);
+            var scope = audit.ReadPage(page);
+            return audit.complete ? scope : null;
         }
 
         internal static Scope ReadAppearance(ClassicPdf pdf, int page, PdfValue reference, ref int remaining, out bool complete)
@@ -180,6 +195,7 @@ namespace Pagivault.Windows
             var reference = pdf.Pages[page];
             var scope = new Scope(reference);
             if (capturePaint) scope.CaptureTagPaint();
+            if (captureGeometry) scope.FormSites = new Dictionary<int, Scope>();
             try
             {
                 var node = pdf.Resolve(reference);
@@ -200,7 +216,7 @@ namespace Pagivault.Windows
 
         private void Scan(Scope scope, byte[] bytes, PdfValue resources, PdfValue pageResources, int depth)
         {
-            if (capturePaint)
+            if (capturePaint || captureGeometry)
             {
                 scope.Content = bytes;
                 scope.Resources = resources;
@@ -209,6 +225,10 @@ namespace Pagivault.Windows
             var syntax = new PdfSyntax(bytes, 0, bytes.Length);
             var operands = new List<PdfValue>();
             var marks = new Stack<bool>();
+            var sequenceIds = captureOrder ? new Stack<int>() : null;
+            if (captureOrder) scope.FirstPaint = new Dictionary<int, int>();
+            const int artifact = -2;
+            int active = -1;
             bool covered = false, inText = false;
             while (syntax.Skip())
             {
@@ -220,6 +240,8 @@ namespace Pagivault.Windows
                     continue;
                 }
                 if (scope.ImageOnly) CheckFigureOperator(scope, token.Text, operands);
+                if (active >= 0 && (PaintOperators.Contains(token.Text) || token.Text == "BI" || token.Text == "Do") &&
+                    !scope.FirstPaint.ContainsKey(active)) scope.FirstPaint.Add(active, token.Start);
                 switch (token.Text)
                 {
                     case "BI":
@@ -241,12 +263,19 @@ namespace Pagivault.Windows
                         return;
                     case "BMC": case "BDC": case "MP": case "DP":
                         bool sequence = token.Text == "BMC" || token.Text == "BDC";
-                        bool mark = ReadMark(scope, resources, operands, token, sequence);
+                        int mcid;
+                        bool mark = ReadMark(scope, resources, operands, token, sequence, out mcid);
                         if (sequence)
                         {
                             if (marks.Count >= 64) throw new InvalidDataException("Marked-content nesting exceeds the inspection limit.");
                             marks.Push(covered);
                             covered |= mark;
+                            if (captureOrder)
+                            {
+                                sequenceIds.Push(active);
+                                if (operands.Count != 0 && operands[0].IsName("Artifact")) active = artifact;
+                                else if (active != artifact && mcid >= 0) active = mcid;
+                            }
                         }
                         break;
                     case "EMC":
@@ -256,6 +285,7 @@ namespace Pagivault.Windows
                             return;
                         }
                         covered = marks.Pop();
+                        if (captureOrder) active = sequenceIds.Pop();
                         break;
                     case "Do":
                         ReadObject(scope, resources, pageResources, depth, token, operands, covered);
@@ -294,8 +324,9 @@ namespace Pagivault.Windows
             }
         }
 
-        private bool ReadMark(Scope scope, PdfValue resources, List<PdfValue> operands, PdfValue token, bool sequence)
+        private bool ReadMark(Scope scope, PdfValue resources, List<PdfValue> operands, PdfValue token, bool sequence, out int mcid)
         {
+            mcid = -1;
             bool properties = token.Text == "BDC" || token.Text == "DP";
             if (operands.Count != (properties ? 2 : 1) || operands[0].Kind != "name")
             {
@@ -330,6 +361,7 @@ namespace Pagivault.Windows
                 Add(scope, "duplicate-mcid", token.Start, number, "The same scope already declares this MCID at decoded offset " + first + ".");
             }
             else scope.Identifiers.Add(number, token.Start);
+            mcid = number;
             return true;
         }
 
@@ -380,6 +412,11 @@ namespace Pagivault.Windows
             }
             var child = ReadForm(scope, reference, value, token.Start, pageResources, depth + 1);
             if (child == null) return;
+            if (captureGeometry)
+            {
+                if (scope.FormSites.Count >= 512) Incomplete(scope, token.Start, "Form placement geometry exceeds the inspection budget.");
+                else scope.FormSites.Add(token.Start, child);
+            }
             int count;
             scope.FormCalls.TryGetValue(child, out count);
             scope.FormCalls[child] = Math.Min(2, count + 1);
@@ -392,7 +429,7 @@ namespace Pagivault.Windows
                     CountPaint(scope, token.Start);
                     if (scope.UncoveredPaint <= 8000) scope.FigureForms.Add(token.Start, child.FigureBox);
                 }
-                else if (scope.FormSites != null)
+                else if (capturePaint)
                 {
                     if (scope.FormSites.Count == 512) Incomplete(scope, token.Start, "Form placement inspection exceeds the tagging budget.");
                     else scope.FormSites.Add(token.Start, child);
@@ -433,6 +470,11 @@ namespace Pagivault.Windows
                     scope.HasFormGeometry = TryFigureBox(value, out scope.FormMatrix, out scope.FigureBox);
                     scope.ImageOnly = scope.HasFormGeometry;
                 }
+                if (captureGeometry)
+                {
+                    scope.FormSites = new Dictionary<int, Scope>();
+                    scope.HasFormGeometry = TryFigureBox(value, out scope.FormMatrix, out scope.FigureBox);
+                }
                 var bytes = pdf.DecodedStream(reference, Math.Min(bytesRemaining, StreamLimit));
                 Scan(scope, bytes, resources, pageResources, depth);
             }
@@ -445,7 +487,7 @@ namespace Pagivault.Windows
         {
             transform = box = PdfTransform.Identity;
             if (form.Get("OC") != null || form.Get("OPI") != null || form.Get("StructParent") != null ||
-                form.Get("StructParents") != null || form.Get("F") != null || form.Get("FFilter") != null ||
+                (!captureGeometry && form.Get("StructParents") != null) || form.Get("F") != null || form.Get("FFilter") != null ||
                 form.Get("FDecodeParms") != null) return false;
             try
             {

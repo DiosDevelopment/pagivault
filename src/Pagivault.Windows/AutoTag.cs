@@ -471,7 +471,16 @@ namespace Pagivault.Windows
             return blocks.ToArray();
         }
 
+        internal static TagPaint[] EstimateVisualOrder(TagPaint[] items, bool rtl, out string layout)
+        {
+            var notes = new List<string>();
+            var blocks = Layout(items, rtl, notes);
+            layout = notes.Contains(ColumnNote) ? "two-columns" : notes.Contains(TableNote) ? "aligned-rows" : "rows";
+            return blocks.SelectMany(block => block.Walk()).Where(item => item.Paint != null).Select(item => item.Paint).ToArray();
+        }
+
         private const string TableNote = "Review aligned rows inferred as tables, including column order and which cells are headers.";
+        private const string ColumnNote = "The proposal reads two text columns in sequence. Confirm the column order.";
         private static float Center(TagPaint item) { return item.Bounds.Top + item.Bounds.Height / 2; }
         private static bool Nearby(TagPaint a, TagPaint b, double limit)
         { return Center(b) > Center(a) && Center(b) - Center(a) <= Math.Max(a.Bounds.Height, b.Bounds.Height) * limit; }
@@ -493,7 +502,7 @@ namespace Pagivault.Windows
                     left.Count(item => item.Bounds.Width >= .18f) < 3 || right.Count(item => item.Bounds.Width >= .18f) < 3 ||
                     Math.Min(left.Select(Center).Max(), right.Select(Center).Max()) <=
                     Math.Max(left.Select(Center).Min(), right.Select(Center).Min())) continue;
-                notes.Add("The proposal reads two text columns in sequence. Confirm the column order.");
+                notes.Add(ColumnNote);
                 var blocks = headings.Select(heading => Leaf("H1", heading)).ToList();
                 foreach (var column in rtl ? new[] { right, left } : new[] { left, right })
                     AddFlow(blocks, column.OrderBy(Center).ToList(), body, rtl, notes);

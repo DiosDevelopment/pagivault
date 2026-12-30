@@ -204,25 +204,30 @@ namespace Pagivault.Windows
             return Read(tag.Page, tag.Mcid);
         }
 
-        private string ReadForm(PdfTag tag)
+        internal bool HasFormOwner(PdfTag tag)
         {
             FormOwnerReport report;
             if (!formReports.TryGetValue(tag.Page, out report))
             {
-                if (remainingScans == 0) return null;
+                if (remainingScans == 0) return false;
                 remainingScans--;
                 if (formReports.Count == 16) formReports.Clear();
                 formReports.Add(tag.Page, report = document.InspectFormOwners(tag.Page));
             }
-            if (!report.Complete) return null;
+            if (!report.Complete) return false;
             string name = DocumentAnalysis.ObjectLabel(tag.FormStream);
             var form = report.Forms.FirstOrDefault(scope => scope.Object == name && scope.InvocationSites == 1 && scope.KeyStatus == "owner-array");
             var owner = form == null ? null : form.Associations.FirstOrDefault(slot => slot.Mcid == tag.FormMcid);
-            if (owner == null || owner.ContentStatus != "sequence-present" || owner.OwnerStatus != "matched" ||
-                owner.MappedOwner != DocumentAnalysis.ObjectLabel(tag.Reference)) return null;
+            return owner != null && owner.ContentStatus == "sequence-present" && owner.OwnerStatus == "matched" &&
+                owner.MappedOwner == DocumentAnalysis.ObjectLabel(tag.Reference);
+        }
+
+        private string ReadForm(PdfTag tag)
+        {
+            if (!HasFormOwner(tag)) return null;
             string actual = DocumentAnalysis.Text(tag.Dictionary.Get("ActualText"));
             if (!string.IsNullOrWhiteSpace(actual)) return actual;
-            var key = Tuple.Create(tag.Page, name);
+            var key = Tuple.Create(tag.Page, DocumentAnalysis.ObjectLabel(tag.FormStream));
             IDictionary<int, string> values;
             if (!formTexts.TryGetValue(key, out values))
             {

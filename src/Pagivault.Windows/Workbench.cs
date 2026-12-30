@@ -396,7 +396,10 @@ namespace Pagivault.Windows
             }
             view.DropDownItems.Add(jump);
             AddMenu(view, "Preview tagged &reading order", PreviewSemanticReadingOrder);
+            AddMenu(view, "Preview semantic HTML…", PreviewSemanticHtml);
             AddMenu(view, "Review &page reading order\u2026", ReviewTaggedPages);
+            AddMenu(view, "Compare page reading orders…", ComparePageReadingOrders);
+            AddMenu(view, "Read tagged text &aloud…", () => ReadTaggedTextAloud());
             AddMenu(view, "PDF &chapters…", ShowChapters);
             AddMenu(view, "Fit &page", () => FitPage(false));
             AddMenu(view, "Fit &width", () => FitPage(true));
@@ -2048,7 +2051,148 @@ namespace Pagivault.Windows
             if (document.Count != initialCount) await ChangeDraft(() => Task.FromResult<DisplayPage>(null));
         }
 
-        private async Task ExportSemanticHtml()
+        private async Task ComparePageReadingOrders()
+        {
+            if (busy || !CanInspect) return;
+            ReadingOrderComparison report = null;
+            await Perform("Comparing page reading orders…", async delegate
+            {
+                report = WorkerWire.Deserialize<ReadingOrderComparison>(
+                    await document.Text("compare-reading-order", Token, page: page));
+            });
+            if (report == null) return;
+
+            ReadingOrderRow selectedRow = null;
+            using (var dialog = new Form { Text = "Compare reading orders · Page " + report.Page,
+                StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(880, 473),
+                MinimumSize = new Size(670, 310), Font = Font, ShowInTaskbar = false })
+            {
+                var summary = new Label { Dock = DockStyle.Top, Height = 56, Padding = new Padding(8, 5, 8, 0),
+                    AccessibleName = "Reading order comparison coverage", Text = ReadingOrderSummary(report) };
+                var list = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false,
+                    HideSelection = false, AccessibleName = "Logical, content-stream and estimated visual ranks by structure tag", Tag = "pane" };
+                list.Columns.Add("Logical", 61);
+                list.Columns.Add("Content", 68);
+                list.Columns.Add("Visual", 61);
+                list.Columns.Add("Tag", 85);
+                list.Columns.Add("Role", 78);
+                list.Columns.Add("Inversions", 82);
+                list.Columns.Add("Text", 416);
+                var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 48, Padding = new Padding(8, 6, 8, 0) };
+                var order = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 195, AccessibleName = "Sort reading order ranks" };
+                order.Items.AddRange(new[] { "Sort by logical order", "Sort by content order", "Sort by visual estimate" });
+                var inspect = new Button { Text = "&Go to tag", AutoSize = true };
+                var close = new Button { Text = "&Close", AutoSize = true, DialogResult = DialogResult.Cancel };
+                footer.Controls.AddRange(new Control[] { order, inspect, close });
+                dialog.Controls.Add(list);
+                dialog.Controls.Add(summary);
+                dialog.Controls.Add(footer);
+                dialog.AcceptButton = inspect;
+                dialog.CancelButton = close;
+                dialog.ActiveControl = list;
+                ColorControl(dialog);
+                StyleDialog(dialog);
+
+                order.SelectedIndexChanged += delegate
+                {
+                    var previous = list.SelectedItems.Count == 1 ? list.SelectedItems[0].Tag as ReadingOrderRow : null;
+                    var sorted = report.Rows.OrderBy(row => order.SelectedIndex == 1 ? row.Content ?? int.MaxValue :
+                        order.SelectedIndex == 2 ? row.Visual ?? int.MaxValue : row.Logical);
+                    list.BeginUpdate();
+                    try
+                    {
+                        list.Items.Clear();
+                        foreach (var row in sorted)
+                        {
+                            var item = new ListViewItem(new[] { row.Logical.ToString(),
+                                row.Content.HasValue ? row.Content.Value.ToString() : "—", row.Visual.HasValue ? row.Visual.Value.ToString() : "—",
+                                row.Tag.Number + " " + row.Tag.Generation + " R", "/" + row.Tag.Role,
+                                row.VisualInversions == 0 ? "" : row.VisualInversions.ToString(), row.Tag.Text ?? "" }) { Tag = row };
+                            list.Items.Add(item);
+                            if (previous == row || previous == null && item.Index == 0) item.Selected = true;
+                        }
+                    }
+                    finally { list.EndUpdate(); }
+                    inspect.Enabled = list.SelectedItems.Count == 1;
+                };
+                list.SelectedIndexChanged += delegate { inspect.Enabled = list.SelectedItems.Count == 1; };
+                dialog.Shown += delegate { inspect.Enabled = list.SelectedItems.Count == 1; };
+                inspect.Click += delegate
+                {
+                    if (list.SelectedItems.Count != 1) return;
+                    selectedRow = (ReadingOrderRow)list.SelectedItems[0].Tag;
+                    dialog.DialogResult = DialogResult.OK;
+                };
+                list.ItemActivate += delegate { inspect.PerformClick(); };
+                order.SelectedIndex = 0;
+                if (dialog.ShowDialog(this) != DialogResult.OK || selectedRow == null) return;
+            }
+
+            var found = Nodes(tree.Nodes).FirstOrDefault(node => Same(node.Tag as TagSnapshot,
+                selectedRow.Tag.Number, selectedRow.Tag.Generation));
+            if (found == null) return;
+            choosingTag = true;
+            try
+            {
+                tree.SelectedNode = found;
+                found.EnsureVisible();
+            }
+            finally { choosingTag = false; }
+            await UpdateSelection();
+        }
+
+        private static string ReadingOrderSummary(ReadingOrderComparison report)
+        {
+            if (report.Rows.Length == 0) return "This page has no resolved structure tags to compare.";
+            string coverage = report.Rows.Length + (report.Truncated ? "+ tags" : " tags") + " · " +
+                report.Rows.Count(row => row.Content.HasValue) + " content ranks · " +
+                report.Rows.Count(row => row.Visual.HasValue) + " visual ranks · " +
+                report.Rows.Count(row => row.VisualInversions != 0) + " tags with visual inversions.";
+            string layout = report.VisualLayout == "two-columns" ? "two columns" :
+                report.VisualLayout == "aligned-rows" ? "aligned rows" : "rows";
+            return coverage + Environment.NewLine + "Visual estimate: " + layout + ", " +
+                (report.Direction == "R2L" ? "right to left" : "left to right") + ". " +
+                (!report.ContentOrderAvailable ? "Content order could not be inspected. " :
+                    report.ContentOrderDiffers ? "Content order differs from logical order. " : "") + "A dash means the rank is unavailable.";
+        }
+
+        private Task ReadTaggedTextAloud(Stream waveOutput = null)
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            if (document.Snapshot.Tags.Length == 0)
+            {
+                status.Text = "Open a tagged PDF to preview its logical text aloud.";
+                return Task.FromResult(0);
+            }
+            using (var dialog = new ReadAloudDialog(document, page, waveOutput) { Font = Font })
+            {
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                dialog.ShowDialog(this);
+            }
+            return Task.FromResult(0);
+        }
+
+        private async Task PreviewSemanticHtml()
+        {
+            if (busy || !CanInspect) return;
+            SemanticPreviewData preview = null;
+            await Perform("Preparing semantic HTML…", async delegate
+            {
+                preview = await document.ReadSemantics(Token);
+            });
+            if (preview == null) return;
+            using (var dialog = new SemanticHtmlDialog(preview.Html, dark, () => ExportSemanticHtml(preview)) { Font = Font })
+            {
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                dialog.ShowDialog(this);
+            }
+        }
+
+        private Task ExportSemanticHtml() { return ExportSemanticHtml(null); }
+
+        private async Task ExportSemanticHtml(SemanticPreviewData snapshot)
         {
             if (busy || !CanInspect) return;
             using (var destination = new SaveFileDialog { Filter = "HTML (*.html)|*.html", DefaultExt = "html",
@@ -2057,7 +2201,7 @@ namespace Pagivault.Windows
                 if (destination.ShowDialog(this) != DialogResult.OK) return;
                 await Perform("Exporting tagged semantic HTML…", async delegate
                 {
-                    var preview = await document.ReadSemantics(Token);
+                    var preview = snapshot ?? await document.ReadSemantics(Token);
                     await SemanticPreview.Save(destination.FileName, preview, Token);
                     status.Text = "Semantic HTML exported.";
                 });
@@ -3559,6 +3703,7 @@ namespace Pagivault.Windows
                     throw new InvalidDataException("The desktop Inspector did not distinguish the Form stream MCID from a page MCID.");
                 await PreviewSemanticReadingOrder();
                 if (!details.Text.Contains("First Form line")) throw new InvalidDataException("The desktop reading-order preview lost the Form text.");
+                await SmokeFormReadingOrder();
                 await CloseTab();
                 if (activeTab != originalTab) await ActivateTab(originalTab);
                 Console.WriteLine("Desktop native Form text proposal, scope and semantic reading-order preview passed.");
@@ -3585,9 +3730,12 @@ namespace Pagivault.Windows
                 if (!details.ReadOnly || string.IsNullOrWhiteSpace(details.AccessibilityObject.Name) ||
                     !details.Text.Contains("Sample display label") || details.Text.Contains("PRIVATE FIELD VALUE"))
                     throw new InvalidDataException("The desktop reading-order preview did not expose only the form label.");
+                await SmokeSemanticHtml();
                 await CloseTab();
                 if (activeTab != originalTab) await ActivateTab(originalTab);
             }
+            var speechFixture = Path.Combine(folder, "long-speech-preview.pdf");
+            if (File.Exists(speechFixture)) await SmokeReadAloud(speechFixture);
             tree.SelectedNode = tree.Nodes[0].Nodes[0];
             await UpdateSelection();
             if (!pageView.Highlight.HasValue || !details.Text.Contains("Mapped role  /Figure"))
@@ -4016,6 +4164,123 @@ namespace Pagivault.Windows
             }
         }
 
+        private async Task SmokeSemanticHtml()
+        {
+            var snapshot = await document.ReadSemantics(CancellationToken.None);
+            Exception failure = null;
+            await UseSmokeDialog("Semantic HTML preview", async window =>
+            {
+                try
+                {
+                    var dialog = (SemanticHtmlDialog)window;
+                    if (await Task.WhenAny(dialog.RenderReady, Task.Delay(15000)) != dialog.RenderReady || !await dialog.RenderReady)
+                        throw new InvalidDataException("Windows did not finish rendering semantic HTML.");
+                    var tabs = dialog.Controls.OfType<TabControl>().Single();
+                    var browser = tabs.TabPages[0].Controls.OfType<WebBrowser>().Single();
+                    var definition = browser.Document;
+                    if (definition.GetElementsByTagName("table").Count != 1 ||
+                        definition.GetElementsByTagName("img").Count != 0 ||
+                        !definition.Body.InnerText.Contains("Sample display label"))
+                        throw new InvalidDataException("The rendered semantic preview lost the accessible table or decoded literal text as markup.");
+                    tabs.SelectedIndex = 1;
+                    var source = tabs.SelectedTab.Controls.OfType<TextBox>().Single();
+                    if (!source.ReadOnly || source.Text != snapshot.Html)
+                        throw new InvalidDataException("The preview source differs from the HTML export snapshot.");
+                }
+                catch (Exception error) { failure = error; }
+                finally { ((Button)window.CancelButton).PerformClick(); }
+            }, PreviewSemanticHtml);
+            if (failure != null) throw new InvalidDataException("The semantic HTML dialog failed.", failure);
+            Console.WriteLine("Desktop semantic HTML preview passed rendered table, passive text and exact source checks.");
+        }
+
+        private async Task SmokeReadAloud(string path)
+        {
+            var originalTab = activeTab;
+            await LoadDocument(path);
+            await Navigate(1, zoom);
+            Exception failure = null;
+            bool spoke = false;
+            using (var output = new MemoryStream())
+            {
+                await UseSmokeDialog("Read tagged text aloud", async window =>
+                {
+                    try
+                    {
+                        var dialog = (ReadAloudDialog)window;
+                        await dialog.PreviewReady;
+                        var controls = window.Controls.OfType<FlowLayoutPanel>().SelectMany(panel => panel.Controls.Cast<Control>()).ToArray();
+                        var scope = controls.OfType<ComboBox>().Single(control => control.AccessibleName == "Reading scope");
+                        var voices = controls.OfType<ComboBox>().Single(control => control.AccessibleName == "Windows speech voice");
+                        var play = controls.OfType<Button>().Single(button => button.Text == "&Play");
+                        var pause = controls.OfType<Button>().Single(button => button.Text == "Pa&use");
+                        var stop = controls.OfType<Button>().Single(button => button.Text == "&Stop");
+                        var preview = window.Controls.OfType<TextBox>().Single();
+                        var state = window.Controls.OfType<Label>().Single();
+                        if (!scope.Focused || !preview.ReadOnly || !preview.Text.StartsWith("Left column line 1") ||
+                            preview.Text.Contains("publication proof"))
+                            throw new InvalidDataException("Read aloud did not open a focused, read-only preview of the current page.");
+                        if (voices.Items.Count == 0)
+                        {
+                            if (play.Enabled || !state.Text.Contains("Windows") || output.Length != 0)
+                                throw new InvalidDataException("Read aloud did not explain its missing Windows voice.");
+                            return;
+                        }
+                        if (output.Length > 44 || !play.Enabled)
+                            throw new InvalidDataException("Read aloud started before Play or did not offer an installed voice.");
+                        play.PerformClick();
+                        await AwaitSpeechControl(() => play.Enabled);
+                        if (state.Text != "Playback finished." || output.Length <= 1000)
+                            throw new InvalidDataException("The Windows voice did not finish the spoken page.");
+                        spoke = true;
+
+                        scope.SelectedIndex = 1;
+                        await dialog.PreviewReady;
+                        if (!preview.Text.Contains("The publication proof") || !preview.Text.Contains("Left column line 1"))
+                            throw new InvalidDataException("Whole-document speech did not rebuild the preview.");
+                        long beforeStop = output.Length;
+                        play.PerformClick();
+                        pause.PerformClick();
+                        if (pause.Text != "&Resume" || state.Text != "Paused.")
+                            throw new InvalidDataException("Pause did not pause the Windows voice.");
+                        pause.PerformClick();
+                        await AwaitSpeechControl(() => output.Length > beforeStop + 4096);
+                        stop.PerformClick();
+                        await AwaitSpeechControl(() => play.Enabled);
+                        if (state.Text != "Playback stopped." || output.Length - beforeStop > 2 * 1024 * 1024)
+                            throw new InvalidDataException("Stop did not cancel the remaining spoken text.");
+
+                        play.PerformClick();
+                        pause.PerformClick();
+                        if (pause.Text != "&Resume") throw new InvalidDataException("Could not exercise Close while paused.");
+                    }
+                    catch (Exception error) { failure = error; }
+                    finally { ((Button)window.CancelButton).PerformClick(); }
+                }, () => ReadTaggedTextAloud(output));
+                if (failure != null) throw new InvalidDataException("The read aloud dialog failed.", failure);
+                if (spoke)
+                {
+                    var wave = output.ToArray();
+                    if (wave.Length <= 1000 || Encoding.ASCII.GetString(wave, 0, 4) != "RIFF" ||
+                        Encoding.ASCII.GetString(wave, 8, 4) != "WAVE") throw new InvalidDataException("Speech produced no WAVE audio.");
+                    await Task.Delay(120);
+                    if (output.ToArray().Length != wave.Length || document.Count != 0)
+                        throw new InvalidDataException("Closing read aloud left playback active or changed the document.");
+                }
+            }
+            await CloseTab();
+            if (activeTab != originalTab) await ActivateTab(originalTab);
+            Console.WriteLine(spoke ? "Desktop read aloud passed local audio, focus, scope, Play, Pause, Resume, Stop and Close."
+                : "Desktop read aloud passed scoped text and the unavailable Windows voice state.");
+        }
+
+        private static async Task AwaitSpeechControl(Func<bool> completed)
+        {
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            while (!completed() && elapsed.Elapsed < TimeSpan.FromSeconds(20)) await Task.Delay(40);
+            if (!completed()) throw new TimeoutException("Windows speech did not complete within the smoke-test deadline.");
+        }
+
         private async Task SmokeTaggedPageOrder(string path)
         {
             var originalTab = activeTab;
@@ -4059,9 +4324,68 @@ namespace Pagivault.Windows
             await ChangeHistory(false);
             if (document.Snapshot.Tags.Single().Children[0].Children[0].Role != "H1")
                 throw new InvalidDataException("Workbench Undo did not restore the rendered drag edit.");
+            await Navigate(1, zoom);
+            bool compared = false;
+            int target = -1;
+            await UseSmokeDialog("Compare reading orders · Page 2", dialog =>
+            {
+                var list = dialog.Controls.OfType<ListView>().Single();
+                var sort = dialog.Controls.OfType<FlowLayoutPanel>().Single().Controls.OfType<ComboBox>().Single();
+                sort.SelectedIndex = 1;
+                if (list.Items.Count == 8)
+                {
+                    var row = list.Items[1];
+                    compared = row.SubItems[0].Text == "5" && row.SubItems[1].Text == "2" && row.SubItems[2].Text == "5" &&
+                        row.SubItems[6].Text == "Right column line 1";
+                    target = ((ReadingOrderRow)row.Tag).Tag.Number;
+                    row.Selected = true;
+                    ((Button)dialog.AcceptButton).PerformClick();
+                }
+                if (dialog.DialogResult != DialogResult.OK) ((Button)dialog.CancelButton).PerformClick();
+            }, ComparePageReadingOrders);
+            if (!compared || selected == null || selected.Number != target || selected.Page != 1 || document.Count != 0)
+                throw new InvalidDataException("Reading-order comparison did not expose the independent ranks or navigate to the selected tag.");
             await CloseTab();
             if (activeTab != originalTab) await ActivateTab(originalTab);
             Console.WriteLine("Desktop authored reading order passed rendered drag, page navigation, draft synchronization and Undo.");
+            Console.WriteLine("Desktop reading-order comparison passed rank sorting and evidence navigation.");
+        }
+
+        private async Task SmokeFormReadingOrder()
+        {
+            Exception failure = null;
+            await UseSmokeDialog("Review tagged reading order", async window =>
+            {
+                try
+                {
+                    var dialog = (TaggedOrderDialog)window;
+                    await dialog.PageReady;
+                    var canvas = dialog.Controls.OfType<AutoTagPageCanvas>().Single();
+                    var list = dialog.Controls.OfType<ListBox>().Single();
+                    var items = list.Items.Cast<string>().ToList();
+                    var heading = canvas.RegionBounds(items.FindIndex(item => item.Contains("Panel heading")));
+                    var introduction = canvas.RegionBounds(items.FindIndex(item => item.Contains("Page introduction")));
+                    if (heading.IsEmpty || introduction.IsEmpty)
+                        throw new InvalidDataException("The reading-order canvas did not locate both scopes.");
+                    SendReviewPointer(canvas, 0x0201, heading, true);
+                    SendReviewPointer(canvas, 0x0200, introduction, true);
+                    SendReviewPointer(canvas, 0x0202, introduction, false);
+                    await dialog.EditReady;
+                    if (document.Count != 1 || !list.Items[0].ToString().Contains("Panel heading"))
+                        throw new InvalidDataException("Dragging the Form heading before the page paragraph did not change the logical order.");
+                    var pageNumber = dialog.Controls.OfType<FlowLayoutPanel>().SelectMany(panel => panel.Controls.OfType<NumericUpDown>()).Single();
+                    pageNumber.Value = 2;
+                    await dialog.PageReady;
+                    if (canvas.Page != 2 || canvas.RegionBounds(0).IsEmpty || !list.Items[0].ToString().Contains("Panel heading"))
+                        throw new InvalidDataException("Page navigation did not load the second page's Form geometry.");
+                }
+                catch (Exception error) { failure = error; }
+                finally { ((Button)window.CancelButton).PerformClick(); }
+            }, ReviewTaggedPages);
+            if (failure != null) throw new InvalidDataException("The authored Form reading-order dialog failed.", failure);
+            await ChangeHistory(false);
+            if (document.Count != 0) throw new InvalidDataException("Undo did not restore the original Form reading order.");
+            Console.WriteLine("Desktop authored Form overlay passed cross-scope drag, page navigation, and Undo.");
         }
 
         private static void SendReviewPointer(AutoTagPageCanvas page, uint message, RectangleF target, bool pressed)

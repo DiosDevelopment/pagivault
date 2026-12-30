@@ -243,7 +243,9 @@ namespace Pagivault.Windows
                 case "pdf-image-dpi": return WorkerWire.Json(PdfImageDpi.Inspect(current, request.Page));
                 case "pdf-document-image-dpi": return WorkerWire.Json(PdfImageDpi.InspectDocument(current));
                 case "semantic-preview": return WorkerWire.Json(SemanticPreview.Build(current));
+                case "speech-preview": return WorkerWire.Json(SemanticPreview.Speech(current, request.Page));
                 case "tagged-order-regions": return WorkerWire.Json(TaggedPageOrder.Read(current, request.Page));
+                case "compare-reading-order": return WorkerWire.Json(ReadingOrderComparison.Read(current, request.Page));
                 case "snapshot": return WorkerWire.Json(Snapshot(current));
                 case "object": return WorkerWire.Bytes(Snippet(current.Raw(current.Resolve(ClassicPdf.Reference(request.Number, request.Generation))), 16000));
                 case "objects": return WorkerWire.Json(current.BrowseObjects(request.Page));
