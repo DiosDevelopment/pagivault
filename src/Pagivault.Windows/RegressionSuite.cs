@@ -41,6 +41,7 @@ namespace Pagivault.Windows
             await TestAutoTagRoles(output);
             await TestAutoTagGeometry(output);
             await TestTaggedPageOrder(output);
+            await TestStandardTagRoles(output);
             await TestSpeechPreview(output);
             await TestPublicationTools(output);
             await TestViewingFallback(output);
@@ -797,6 +798,53 @@ namespace Pagivault.Windows
             Require(Math.Abs(pixel.R - 0x25) < 8 && Math.Abs(pixel.G - 0x63) < 8 && Math.Abs(pixel.B - 0xa0) < 8, error);
         }
 
+        private static async Task TestStandardTagRoles(string output)
+        {
+            var path = Path.Combine(output, "auto-tag-verified.pdf");
+            var bytes = ClassicPdf.ReadFile(path);
+            var source = new ClassicPdf(bytes);
+            var scope = PdfEdits.Flatten(source.Tags).First(tag => tag.Role == "Sect");
+            var heading = scope.Children.Single(tag => tag.Role == "H1");
+            var paragraph = scope.Children.Single(tag => tag.Role == "P");
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(bytes, token);
+            await document.Apply(new WorkerEdit { Kind = "set-tag-role", Number = heading.Reference.Number, Value = "P" }, token);
+            await document.Apply(new WorkerEdit { Kind = "set-tag-role", Number = paragraph.Reference.Number, Value = "H3" }, token);
+            await document.Apply(new WorkerEdit { Kind = "set-tag-role", Number = scope.Reference.Number, Value = "Div" }, token);
+            await document.ChangeHistory(false, token);
+            Require((await document.ReadSemantics(token)).Html.Contains("<h3>"), "Undo removed a preceding role change.");
+            await document.ChangeHistory(true, token);
+            var outputPath = Path.Combine(output, "tag-roles-verified.pdf");
+            await document.Save(outputPath, token);
+            var reopened = new ClassicPdf(ClassicPdf.ReadFile(outputPath));
+            var newScope = PdfEdits.Flatten(reopened.Tags).Single(tag => tag.Reference.Number == scope.Reference.Number);
+            Require(newScope.Role == "Div" &&
+                newScope.Children.Select(tag => tag.Reference.Number).SequenceEqual(scope.Children.Select(tag => tag.Reference.Number)) &&
+                newScope.Children.Single(tag => tag.Reference.Number == heading.Reference.Number).Role == "P" &&
+                newScope.Children.Single(tag => tag.Reference.Number == paragraph.Reference.Number).Role == "H3" &&
+                reopened.InspectParentTree(0).Associations.All(slot => slot.Status == "matched") &&
+                File.ReadAllBytes(path).SequenceEqual(bytes), "Role changes lost logical children, parent ownership or source bytes.");
+
+            var form = new ClassicPdf(ClassicPdf.ReadFile(Path.Combine(output, "native-form-tags-verified.pdf")));
+            var formHeading = PdfEdits.Flatten(form.Tags).First(tag => tag.Role == "H1" && tag.FormStream != null);
+            var formEdit = new PdfEdits(form);
+            formEdit.ChangeTagRole(formHeading, "P");
+            Require(new TaggedTextReader(formEdit.Preview()).HasFormOwner(formHeading),
+                "Renaming a Form-scoped heading changed its stream-local owner.");
+            var attributed = new ClassicPdf(source.Incremental(new Dictionary<int, string> {
+                { heading.Reference.Number, source.Replace(heading.Dictionary, "C", "/HeadingStyle") }
+            }));
+            bool refused = false;
+            try
+            {
+                new PdfEdits(attributed).ChangeTagRole(PdfEdits.Flatten(attributed.Tags)
+                    .Single(tag => tag.Reference.Number == heading.Reference.Number), "P");
+            }
+            catch (InvalidDataException) { refused = true; }
+            Require(refused, "A role change accepted a tag with potentially role-specific class attributes.");
+            Console.WriteLine("Standard tag roles passed draft history, verified reopening, attributes and scoped ownership.");
+        }
+
         private static async Task TestSpeechPreview(string output)
         {
             var token = CancellationToken.None;
@@ -1235,6 +1283,8 @@ namespace Pagivault.Windows
             WriteMarkedContentFixtures(pdf, output);
             WriteFormOwnerFixtures(pdf, output);
             WriteAnnotationOwnerFixtures(pdf, output);
+            WriteAssociatedFileFixtures(pdf, output);
+            WriteTagInspectionFixtures(pdf, output);
             WriteLinkBindingFixtures(pdf, output);
             WriteLinkReviewFixtures(pdf, output);
             WriteAnnotationTabOrderFixtures(pdf, output);
@@ -1251,6 +1301,16 @@ namespace Pagivault.Windows
             File.WriteAllBytes(Path.Combine(output, "parent-tree-shared-key.pdf"),
                 pdf.Incremental(new Dictionary<int, string> { { 20, mismatched }, { 21, "<< /StructParent 3 >>" } }));
             File.WriteAllBytes(Path.Combine(output, "tag-reparent-source.pdf"), pdf.Incremental(SectionFixture(pdf)));
+            var emptyContainer = SectionFixture(pdf);
+            emptyContainer[24] = "<< /Type /StructElem /S /Art /P 7 0 R >>";
+            File.WriteAllBytes(Path.Combine(output, "tag-empty-no-kids.pdf"), pdf.Incremental(emptyContainer));
+            emptyContainer[27] = "<< /SE 24 0 R >>";
+            File.WriteAllBytes(Path.Combine(output, "tag-empty-referenced.pdf"), pdf.Incremental(emptyContainer));
+            emptyContainer.Remove(27);
+            emptyContainer[24] = "<< /Type /StructElem /S /Sect /P 7 0 R /K 0 >>";
+            File.WriteAllBytes(Path.Combine(output, "tag-empty-claims-content.pdf"), pdf.Incremental(emptyContainer));
+            emptyContainer[24] = "<< /Type /StructElem /S /Sect /P 7 0 R /ID (referenced-section) >>";
+            File.WriteAllBytes(Path.Combine(output, "tag-empty-with-id.pdf"), pdf.Incremental(emptyContainer));
             File.WriteAllBytes(Path.Combine(output, "orphan-tags-source.pdf"), pdf.Incremental(new Dictionary<int, string> {
                 { 28, "<< /Type /StructElem /S /P /P 7 0 R >>" },
                 { 29, "<< /S /Span /P 7 0 R >>" },
@@ -1815,6 +1875,126 @@ namespace Pagivault.Windows
             changes.Remove(16);
             changes[26] = "<< /Limits [<48454144002D41> <48454144002D41>] /Names [<48454144002D41> 16 0 R] >>";
             File.WriteAllBytes(Path.Combine(output, "table-header-id-mismatched.pdf"), pdf.Incremental(changes));
+        }
+
+        private static void WriteTagInspectionFixtures(ClassicPdf pdf, string output)
+        {
+            var root = pdf.Resolve(pdf.StructureRootReference);
+            var reference = ClassicPdf.Reference(7, 0);
+            var tag = pdf.Resolve(reference);
+            var changes = new Dictionary<int, string> {
+                { pdf.StructureRootReference.Number, pdf.Replace(root, "ClassMap", "40 0 R") },
+                { 7, ReplaceFixtureEntries(pdf, tag, new[] { "A", "C", "R" },
+                    new[] { "[<< /O /Layout /Placement /Block >> 1 41 0 R]", "[/PrintClass 2]", "2" }) },
+                { 40, "<< /PrintClass [<< /O /Layout /TextAlign /Center >> 42 0 R] >>" },
+                { 41, "<< /O /Table /Scope /Column >>" },
+                { 42, "<< /O /UserProperties /P [<< /N (Group) /V (Editorial) >>] >>" }
+            };
+            var bytes = pdf.Incremental(changes);
+            File.WriteAllBytes(Path.Combine(output, "tag-attributes.pdf"), bytes);
+            var report = StructureAttributes.Inspect(new ClassicPdf(bytes), reference);
+            Require(report.Complete && report.TagRevision == 2 && report.Attributes.Length == 4 &&
+                report.Attributes[0].Revision == 1 && report.Attributes[1].Object == "41 0 R" &&
+                report.Attributes[2].ClassName == "/PrintClass" && report.Attributes[2].Revision == 2 &&
+                report.Attributes[2].Syntax.Contains("/TextAlign /Center") && report.Attributes[3].Owner == "/UserProperties",
+                "Structure attribute evidence lost order, revision, ownership or ClassMap provenance.");
+            changes[7] = ReplaceFixtureEntries(pdf, tag, new[] { "A", "C", "R" },
+                new[] { "[<< /O /Layout /Placement /Block >> 7 43 0 R]", "/Undefined", "2" });
+            bytes = pdf.Incremental(changes);
+            File.WriteAllBytes(Path.Combine(output, "tag-attributes-incomplete.pdf"), bytes);
+            report = StructureAttributes.Inspect(new ClassicPdf(bytes), reference);
+            Require(!report.Complete && report.Attributes.Length == 1 && report.Issues.Length == 3,
+                "Structure attributes reported malformed entries as valid or lost readable evidence.");
+            changes[7] = pdf.Replace(tag, "A", "[" + string.Join(" ", Enumerable.Repeat("41 0 R", 50)) + "]");
+            report = StructureAttributes.Inspect(new ClassicPdf(pdf.Incremental(changes)), reference);
+            Require(!report.Complete && report.Attributes.Length == 48, "Structure attribute inspection exceeded its record budget.");
+
+            changes.Clear();
+            changes[7] = pdf.Replace(tag, "S", "/CustomArticle");
+            changes[pdf.StructureRootReference.Number] = pdf.Replace(root, "RoleMap", "40 0 R");
+            changes[40] = "<< /CustomArticle /Intermediate /Intermediate /Document >>";
+            bytes = pdf.Incremental(changes);
+            File.WriteAllBytes(Path.Combine(output, "tag-role-map.pdf"), bytes);
+            var roles = TagRoleMaps.Inspect(new ClassicPdf(bytes), reference);
+            Require(roles.Complete && roles.TerminalRole == "Document" &&
+                roles.Path.Select(step => step.Role).SequenceEqual(new[] { "CustomArticle", "Intermediate", "Document" }),
+                "The default role map did not preserve the full authored path.");
+            changes[40] = "<< /CustomArticle /Intermediate /Intermediate /CustomArticle >>";
+            bytes = pdf.Incremental(changes);
+            File.WriteAllBytes(Path.Combine(output, "tag-role-map-cycle.pdf"), bytes);
+            roles = TagRoleMaps.Inspect(new ClassicPdf(bytes), reference);
+            Require(!roles.Complete && roles.TerminalRole == null && roles.Issue.Contains("cycle") && roles.Path.Length == 3,
+                "Cyclic role maps returned a terminal role.");
+
+            changes[7] = ReplaceFixtureEntries(pdf, tag, new[] { "S", "NS" }, new[] { "/CustomArticle", "41 0 R" });
+            changes[pdf.StructureRootReference.Number] = ReplaceFixtureEntries(pdf, root,
+                new[] { "RoleMap", "Namespaces" }, new[] { "<< /Document /Sect >>", "[41 0 R 42 0 R]" });
+            changes[41] = "<< /Type /Namespace /NS (urn:pagivault:original) /RoleMapNS 40 0 R >>";
+            changes[42] = "<< /Type /Namespace /NS (urn:pagivault:target) /RoleMapNS << /Intermediate /Document >> >>";
+            changes[40] = "<< /CustomArticle [/Intermediate 42 0 R] >>";
+            bytes = pdf.Incremental(changes);
+            File.WriteAllBytes(Path.Combine(output, "tag-role-map-namespaces.pdf"), bytes);
+            roles = TagRoleMaps.Inspect(new ClassicPdf(bytes), reference);
+            Require(roles.Complete && roles.TerminalRole == "Document" && roles.Path[0].MapObject == "40 0 R" &&
+                roles.Path[1].NamespaceObject == "42 0 R" && roles.Path[1].Namespace == "urn:pagivault:target",
+                "A role map crossing namespaces lost its target or reapplied the root map to the default namespace.");
+            changes[40] = "<< /CustomArticle [/Intermediate 42 1 R] >>";
+            roles = TagRoleMaps.Inspect(new ClassicPdf(pdf.Incremental(changes)), reference);
+            Require(!roles.Complete && roles.Path[1].NamespaceObject == "42 1 R" && roles.TerminalRole == null,
+                "A role map accepted a stale namespace reference.");
+            Console.WriteLine("Tag inspection passed authored attributes, revision evidence, role chains and malformed cases.");
+        }
+
+        private static string ReplaceFixtureEntries(ClassicPdf pdf, PdfValue dictionary, string[] keys, string[] values)
+        {
+            string syntax = pdf.Raw(dictionary);
+            for (int i = 0; i < keys.Length; i++)
+            {
+                byte[] bytes = PdfSyntax.Bytes.GetBytes(syntax);
+                syntax = pdf.Replace(new PdfSyntax(bytes, 0, bytes.Length).Read(), keys[i], values[i]);
+            }
+            return syntax;
+        }
+
+        private static void WriteAssociatedFileFixtures(ClassicPdf pdf, string output)
+        {
+            var document = pdf.Resolve(ClassicPdf.Reference(7, 0));
+            const string fileData = "year,total\n2026,18\n";
+            var entries = new Dictionary<int, string> {
+                { 7, pdf.Replace(document, "AF", "40 0 R") },
+                { 40, "[41 0 R << /Type /Filespec /F (https://example.invalid/notes.txt) /AFRelationship /Supplement >>]" },
+                { 41, "<< /Type /Filespec /F (totals.csv) /UF <FEFF0054006F00740061006C0073002003A9002E006300730076> " +
+                    "/Desc (Annual totals) /AFRelationship /Data /EF << /UF 42 0 R >> >>" },
+                { 42, MarkedStream(fileData, " /Type /EmbeddedFile /Subtype /text#2Fcsv") }
+            };
+            var bytes = pdf.Incremental(entries);
+            File.WriteAllBytes(Path.Combine(output, "tag-associated-files.pdf"), bytes);
+            var tagged = new ClassicPdf(bytes);
+            var report = AssociatedFiles.InspectTag(tagged, ClassicPdf.Reference(7, 0));
+            Require(report.Complete && report.DeclaredCount == 2 && report.Files[0].Relationship == "Data" &&
+                report.Files[0].FileName == "Totals Ω.csv" && report.Files[0].Specification == "41 0 R" &&
+                report.Files[0].Streams.Single().Object == "42 0 R" && report.Files[0].Streams[0].MediaType == "text/csv" &&
+                report.Files[0].Streams[0].EncodedBytes == fileData.Length && report.Files[1].Storage == "external-reference",
+                "The associated file inventory lost the tag's file specification or inert external reference.");
+            Require(AssociatedFiles.InspectTag(tagged, ClassicPdf.Reference(8, 0)).DeclaredCount == 0,
+                "An unrelated tag inherited the document structure's associated files.");
+
+            entries[40] = "[99 0 R 41 0 R << /F (missing.txt) >> null]";
+            entries[41] = entries[41].Replace("42 0 R", "42 1 R");
+            var damaged = pdf.Incremental(entries);
+            File.WriteAllBytes(Path.Combine(output, "tag-associated-files-incomplete.pdf"), damaged);
+            var incomplete = AssociatedFiles.InspectTag(new ClassicPdf(damaged), ClassicPdf.Reference(7, 0));
+            Require(!incomplete.Complete && incomplete.DeclaredCount == 4 && incomplete.Files[0].Specification == "99 0 R" &&
+                incomplete.Files.All(file => file.Issues.Length > 0 && file.Streams.Length == 0),
+                "Malformed or stale file specifications were treated as complete.");
+            entries[40] = "42 0 R";
+            Require(!AssociatedFiles.InspectTag(new ClassicPdf(pdf.Incremental(entries)), ClassicPdf.Reference(7, 0)).DeclaredCount.HasValue,
+                "An indirect AF entry without an array was treated as readable.");
+            entries[40] = "[" + string.Join(" ", Enumerable.Repeat("41 0 R", 65)) + "]";
+            var bounded = AssociatedFiles.InspectTag(new ClassicPdf(pdf.Incremental(entries)), ClassicPdf.Reference(7, 0));
+            Require(!bounded.Complete && bounded.DeclaredCount == 65 && bounded.Files.Length == 64 && bounded.Note != null,
+                "Associated-file reporting exceeded its row limit or failed to report truncation.");
+            Console.WriteLine("Structure associated files passed Unicode metadata, stream evidence, malformed entries and row limits.");
         }
 
         private static Dictionary<int, string> SectionFixture(ClassicPdf pdf)

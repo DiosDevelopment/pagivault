@@ -16,8 +16,8 @@ namespace Pagivault.Windows
         {
             return new[] { "inspect", "image-info", "pdf-image-dpi", "chapters", "add-chapter", "structure", "validate", "batch", "diff", "privacy", "diagnose", "repair-eof", "suggest", "export", "mark",
                 "text-areas", "replace-text", "ocr-text", "replace-ocr-text", "make-ocr-copy", "searchable-ocr", "auto-tag-preview", "auto-tag", "objects", "object",
-                "compare-findings", "set-heading-level", "set-header-scope", "table-grid", "set-cell-span", "parent-tree", "form-owners", "annotation-owners", "marked-content", "repair-parent-owner", "repair-form-owner", "repair-annotation-owner",
-                "move-tag", "reparent-tag", "wrap-tag", "unwrap-tag", "set-cell-headers", "set-heading-levels", "orphan-tags", "associate-link-annotation", "move-link-annotation",
+                "compare-findings", "set-heading-level", "set-tag-role", "set-header-scope", "table-grid", "set-cell-span", "parent-tree", "form-owners", "annotation-owners", "marked-content", "repair-parent-owner", "repair-form-owner", "repair-annotation-owner",
+                "move-tag", "reparent-tag", "wrap-tag", "unwrap-tag", "remove-empty-tag", "set-cell-headers", "set-heading-levels", "orphan-tags", "tag-associated-files", "tag-attributes", "tag-role-map", "associate-link-annotation", "move-link-annotation",
                 "set-link-alt", "set-link-description", "annotation-order", "set-tab-order", "move-annotation-tab", "form-accessibility", "repair-widget-association", "find-tag-type", "validate-profile", "semantic-preview", "speech-preview", "tagged-order-page", "compare-reading-order", "export-semantic-html", "export-table", "--help" }.Contains(command);
         }
 
@@ -33,6 +33,7 @@ namespace Pagivault.Windows
             Console.WriteLine("       Pagivault-Cli objects <file.pdf> [index-page]");
             Console.WriteLine("       Pagivault-Cli object <file.pdf> <object-number> [generation]");
             Console.WriteLine("       Pagivault-Cli set-heading-level <file.pdf> <new.pdf> <object-number> <level> [generation]");
+            Console.WriteLine("       Pagivault-Cli set-tag-role <file.pdf> <new.pdf> <tag[:generation]> <role>");
             Console.WriteLine("       Pagivault-Cli set-heading-levels <file.pdf> <new.pdf> <level> <heading-list>");
             Console.WriteLine("       Pagivault-Cli set-header-scope <file.pdf> <new.pdf> <object-number> Row|Column|Both [generation]");
             Console.WriteLine("       Pagivault-Cli table-grid <file.pdf> <table-number> [generation]");
@@ -47,6 +48,9 @@ namespace Pagivault.Windows
             Console.WriteLine("       Pagivault-Cli move-annotation-tab <file.pdf> <new.pdf> <page> <annotation[:generation]> before|after <sibling[:generation]>");
             Console.WriteLine("       Pagivault-Cli marked-content <file.pdf> <page>");
             Console.WriteLine("       Pagivault-Cli orphan-tags <file.pdf>");
+            Console.WriteLine("       Pagivault-Cli tag-associated-files <file.pdf> <tag-number> [generation]");
+            Console.WriteLine("       Pagivault-Cli tag-attributes <file.pdf> <tag-number> [generation]");
+            Console.WriteLine("       Pagivault-Cli tag-role-map <file.pdf> <tag-number> [generation]");
             Console.WriteLine("       Pagivault-Cli find-tag-type <file.pdf> <type-or-role>");
             Console.WriteLine("       Pagivault-Cli repair-parent-owner <file.pdf> <new.pdf> <tag-number> [generation]");
             Console.WriteLine("       Pagivault-Cli repair-form-owner <file.pdf> <new.pdf> <tag[:generation]> [<form[:generation]> <mcid>]");
@@ -58,6 +62,7 @@ namespace Pagivault.Windows
             Console.WriteLine("       Pagivault-Cli reparent-tag <file.pdf> <new.pdf> <tag-number> <parent-number> [tag-generation] [parent-generation]");
             Console.WriteLine("       Pagivault-Cli wrap-tag <file.pdf> <new.pdf> <tag-number> Sect|Div [generation]");
             Console.WriteLine("       Pagivault-Cli unwrap-tag <file.pdf> <new.pdf> <container-number> [generation]");
+            Console.WriteLine("       Pagivault-Cli remove-empty-tag <file.pdf> <new.pdf> <container-number> [generation]");
             Console.WriteLine("       Pagivault-Cli set-cell-span <file.pdf> <new.pdf> <cell-number> <rows> <columns> [generation]");
             Console.WriteLine("       Pagivault-Cli set-cell-headers <file.pdf> <new.pdf> <cell-number> <header-list> [generation]");
             Console.WriteLine("       Pagivault-Cli batch <directory>");
@@ -185,6 +190,13 @@ namespace Pagivault.Windows
                         string inspection = args[0] == "object" ? "object-json" : "table-grid";
                         Console.WriteLine(WorkerWire.Text(await WorkerWire.Data(inspection, selected, ReadBytes(args[1]), cancellation)));
                         return 0;
+                    case "set-tag-role":
+                        if (args.Length != 5 || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var roleTag = ClassicPdf.ParseReferences(args[3], 1).Single();
+                        await SaveStructureEdit(args[1], args[2], new WorkerEdit { Kind = "set-tag-role", Number = roleTag.Number,
+                            Generation = roleTag.Generation, Value = args[4] }, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", number = roleTag.Number, generation = roleTag.Generation, role = args[4] }));
+                        return 0;
                     case "set-heading-level":
                     case "set-header-scope":
                         if (args.Length < 5 || args.Length > 6 ||
@@ -261,9 +273,13 @@ namespace Pagivault.Windows
                         return 0;
                     case "repair-parent-owner":
                     case "unwrap-tag":
+                    case "remove-empty-tag":
                         if (args.Length < 4 || args.Length > 5 ||
                             !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
-                        var parentOwner = new WorkerEdit { Kind = args[0] == "unwrap-tag" ? "unwrap-container" : "repair-parent-owner",
+                        string kind = args[0];
+                        if (kind == "unwrap-tag") kind = "unwrap-container";
+                        if (kind == "remove-empty-tag") kind = "remove-empty-container";
+                        var parentOwner = new WorkerEdit { Kind = kind,
                             Number = ReadObjectNumber(args[3]),
                             Generation = args.Length == 5 ? ReadGeneration(args[4]) : 0 };
                         await SaveStructureEdit(args[1], args[2], parentOwner, cancellation);
@@ -338,6 +354,27 @@ namespace Pagivault.Windows
                         var orphans = await WorkerWire.Request<OrphanTagReport>("orphan-tags", null, ReadBytes(args[1]), null, cancellation);
                         Console.WriteLine(Json(orphans));
                         return orphans.Tags.Length > 0 || orphans.UnreadableObjects > 0 ? 1 : 0;
+                    case "tag-role-map":
+                        if (args.Length < 3 || args.Length > 4) break;
+                        var tagRoleMap = await WorkerWire.Request<TagRoleMapReport>("tag-role-map",
+                            new WorkerRequest { Number = ReadObjectNumber(args[2]), Generation = args.Length == 4 ? ReadGeneration(args[3]) : 0 },
+                            ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(tagRoleMap));
+                        return tagRoleMap.Complete ? 0 : 1;
+                    case "tag-attributes":
+                        if (args.Length < 3 || args.Length > 4) break;
+                        var tagAttributes = await WorkerWire.Request<StructureAttributeReport>("tag-attributes",
+                            new WorkerRequest { Number = ReadObjectNumber(args[2]), Generation = args.Length == 4 ? ReadGeneration(args[3]) : 0 },
+                            ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(tagAttributes));
+                        return tagAttributes.Complete ? 0 : 1;
+                    case "tag-associated-files":
+                        if (args.Length < 3 || args.Length > 4) break;
+                        var associatedFiles = await WorkerWire.Request<AssociatedFileReport>("tag-associated-files",
+                            new WorkerRequest { Number = ReadObjectNumber(args[2]), Generation = args.Length == 4 ? ReadGeneration(args[3]) : 0 },
+                            ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(associatedFiles));
+                        return associatedFiles.Complete ? 0 : 1;
                     case "find-tag-type":
                         if (args.Length != 3) break;
                         Console.WriteLine(WorkerWire.Text(await WorkerWire.Data("find-tag-type", new WorkerRequest { Format = args[2] },

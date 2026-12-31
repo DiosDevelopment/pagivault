@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0
+
+- Change compatible paragraph, heading, and section tag roles and save a verified copy with the original marked content preserved.
+- Remove empty section tags from the logical structure, with Undo and Redo in the desktop app.
+- Inspect a tag's associated files, including Unicode names, relationships, and embedded stream metadata.
+- Inspect authored tag attributes and ClassMap assignments with their owners, object references, and revision numbers.
+- Follow the role mappings for a tag across aliases and namespaces, with evidence for cycles and unreadable entries.
+
 ## 1.4.0
 
 - Added an in-app semantic HTML preview with rendered and source views and export of the same draft.

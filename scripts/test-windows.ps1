@@ -56,6 +56,13 @@ if ($tiffInfo.Frames.Count -ne 2 -or $tiffInfo.Frames[1].DpiX -ne 254 -or !$plac
 
 $autoTagSource = Join-Path $output 'auto-tag-source.pdf'
 $authoredOrderSource = Join-Path $output 'auto-tag-verified.pdf'
+$authoredTag = (Invoke-JsonCommand 0 @('tagged-order-page', $authoredOrderSource, '1')).Regions[0]
+$changedRole = Join-Path $output 'cli-tag-role.pdf'
+$roleResult = Invoke-JsonCommand 0 @('set-tag-role', $authoredOrderSource, $changedRole,
+    "$($authoredTag.Number):$($authoredTag.Generation)", 'P')
+$roleAfter = (Invoke-JsonCommand 0 @('tagged-order-page', $changedRole, '1')).Regions[0]
+if ($roleResult.status -ne 'verified' -or $roleAfter.Role -ne 'P' -or $roleAfter.Number -ne $authoredTag.Number -or
+    $roleAfter.Text -ne $authoredTag.Text) { throw 'Tag role edit did not preserve the original tag and marked text.' }
 $agreedOrder = Invoke-JsonCommand 0 @('compare-reading-order', $authoredOrderSource, '1')
 $columnOrder = Invoke-JsonCommand 1 @('compare-reading-order', $authoredOrderSource, '2')
 $reordered = Invoke-JsonCommand 1 @('compare-reading-order', (Join-Path $output 'tagged-page-reordered.pdf'), '1')
@@ -624,6 +631,49 @@ if ($unwrapped.status -ne 'verified' -or $unwrappedSection.Count -ne 1 -or
     !$unwrappedDiff.visualEvaluated -or $unwrappedDiff.changedPageRasters.Count -ne 0) {
     throw 'Removing a container did not preserve its child, marked content and page appearance.'
 }
+foreach ($name in @('tag-reparent-source', 'tag-empty-no-kids')) {
+    $emptySource = Join-Path $output "$name.pdf"
+    $emptyCopy = Join-Path $output "$name-removed.pdf"
+    $emptyHash = (Get-FileHash -LiteralPath $emptySource).Hash
+    $emptyBefore = Invoke-JsonCommand 0 @('structure', $emptySource)
+    $emptyResult = Invoke-JsonCommand 0 @('remove-empty-tag', $emptySource, $emptyCopy, '24')
+    $emptyAfter = Invoke-JsonCommand 0 @('structure', $emptyCopy)
+    $emptyDiff = Invoke-JsonCommand 1 @('diff', $emptySource, $emptyCopy, '--visual')
+    $emptyOwners = Invoke-JsonCommand 0 @('parent-tree', $emptyCopy, '1')
+    $expectedSiblings = @($emptyBefore.children.identifier | Where-Object { $_ -ne '24 0 R' }) -join ','
+    if ($emptyResult.status -ne 'verified' -or ($emptyAfter.children.identifier -join ',') -ne $expectedSiblings -or
+        !$emptyDiff.visualEvaluated -or $emptyDiff.changedPageRasters.Count -ne 0 -or
+        $emptyOwners.Associations[1].MappedOwner -ne '9 0 R' -or $emptyOwners.Associations[1].Status -ne 'matched' -or
+        (Get-FileHash -LiteralPath $emptySource).Hash -ne $emptyHash) {
+        throw 'Empty tag removal changed sibling order, original bytes, page appearance or marked-content ownership.'
+    }
+}
+$attributeSource = Join-Path $output 'tag-attributes.pdf'
+$attributeHash = (Get-FileHash -LiteralPath $attributeSource).Hash
+$attributes = Invoke-JsonCommand 0 @('tag-attributes', $attributeSource, '7')
+$incompleteAttributes = Invoke-JsonCommand 1 @('tag-attributes', (Join-Path $output 'tag-attributes-incomplete.pdf'), '7')
+$namespacedRoles = Invoke-JsonCommand 0 @('tag-role-map', (Join-Path $output 'tag-role-map-namespaces.pdf'), '7')
+$cyclicRoles = Invoke-JsonCommand 1 @('tag-role-map', (Join-Path $output 'tag-role-map-cycle.pdf'), '7')
+if ($attributes.SchemaVersion -ne 1 -or $attributes.Attributes.Count -ne 4 -or
+    $attributes.Attributes[2].ClassName -ne '/PrintClass' -or $attributes.Attributes[2].Revision -ne 2 -or
+    $incompleteAttributes.Complete -or $incompleteAttributes.Attributes.Count -ne 1 -or
+    $namespacedRoles.TerminalRole -ne 'Document' -or $namespacedRoles.Path[1].NamespaceObject -ne '42 0 R' -or
+    $cyclicRoles.Complete -or $cyclicRoles.Issue -notmatch 'cycle' -or
+    (Get-FileHash -LiteralPath $attributeSource).Hash -ne $attributeHash) {
+    throw 'Tag inspector CLI omitted authored evidence, accepted a malformed map or modified its input.'
+}
+$tagFileSource = Join-Path $output 'tag-associated-files.pdf'
+$fileSourceHash = (Get-FileHash -LiteralPath $tagFileSource).Hash
+$tagFiles = Invoke-JsonCommand 0 @('tag-associated-files', $tagFileSource, '7')
+$unassociatedTag = Invoke-JsonCommand 0 @('tag-associated-files', $tagFileSource, '8')
+$incompleteFiles = Invoke-JsonCommand 1 @('tag-associated-files', (Join-Path $output 'tag-associated-files-incomplete.pdf'), '7')
+if ($tagFiles.SchemaVersion -ne 1 -or $tagFiles.DeclaredCount -ne 2 -or
+    $tagFiles.Files[0].Relationship -ne 'Data' -or $tagFiles.Files[0].Streams[0].MediaType -ne 'text/csv' -or
+    $tagFiles.Files[1].Storage -ne 'external-reference' -or $unassociatedTag.DeclaredCount -ne 0 -or
+    $incompleteFiles.Files[0].Specification -ne '99 0 R' -or $incompleteFiles.Complete -or
+    (Get-FileHash -LiteralPath $tagFileSource).Hash -ne $fileSourceHash) {
+    throw 'Associated-file inspection lost scoped metadata, incomplete evidence or source preservation.'
+}
 $orphans = Invoke-JsonCommand 1 @('orphan-tags', (Join-Path $output 'orphan-tags-source.pdf'))
 $unwrappedOrphans = Invoke-JsonCommand 1 @('orphan-tags', $unwrappedCopy)
 $cleanTags = Invoke-JsonCommand 0 @('orphan-tags', $complex)
@@ -643,6 +693,10 @@ try {
     if ($LASTEXITCODE -ne 2 -or (Test-Path -LiteralPath $reparentRejected)) { throw 'Tag grouping accepted a table header container role.' }
     & $exe unwrap-tag (Join-Path $output 'tag-container-referenced.pdf') $reparentRejected 24 2>$null
     if ($LASTEXITCODE -ne 2 -or (Test-Path -LiteralPath $reparentRejected)) { throw 'Unwrapping removed an externally referenced container.' }
+    foreach ($name in @('tag-reparent-edited', 'tag-empty-referenced', 'tag-empty-claims-content', 'tag-empty-with-id')) {
+        & $exe remove-empty-tag (Join-Path $output "$name.pdf") $reparentRejected 24 2>$null
+        if ($LASTEXITCODE -ne 2 -or (Test-Path -LiteralPath $reparentRejected)) { throw "Empty tag removal accepted $name." }
+    }
 } finally { $ErrorActionPreference = 'Stop' }
 $diff = Invoke-JsonCommand 1 @('diff', $original, $edited, '--visual')
 if (!$diff.visualEvaluated -or $diff.changedPageRasters.Count -ne 0 -or $diff.structuralChanges.Count -ne 2) {

@@ -259,6 +259,12 @@ namespace Pagivault.Windows
                 case "annotation-order": return WorkerWire.Json(current.InspectAnnotationTabOrder(request.Page, request.Format));
                 case "marked-content": return WorkerWire.Json(MarkedContentAudit.Inspect(current, request.Page));
                 case "orphan-tags": return WorkerWire.Json(DocumentAnalysis.FindOrphanTags(current));
+                case "tag-role-map": return WorkerWire.Json(TagRoleMaps.Inspect(current,
+                    ClassicPdf.Reference(request.Number, request.Generation)));
+                case "tag-attributes": return WorkerWire.Json(StructureAttributes.Inspect(current,
+                    ClassicPdf.Reference(request.Number, request.Generation)));
+                case "tag-associated-files": return WorkerWire.Json(AssociatedFiles.InspectTag(current,
+                    ClassicPdf.Reference(request.Number, request.Generation)));
                 case "find-tag-type": return WorkerWire.Json(DocumentAnalysis.FindTagType(current, request.Format));
                 case "findings": return WorkerWire.Bytes(DocumentAnalysis.RenderFindings(DocumentAnalysis.Validate(current)));
                 case "search-text": return WorkerWire.Bytes(SearchText(current, request.Format, request.Page));
@@ -413,6 +419,7 @@ namespace Pagivault.Windows
                     case "alt": journal.FigureAlt(tag, change.Value); break;
                     case "actual": journal.ActualText(tag, change.Value); break;
                     case "heading-level": journal.HeadingLevel(tag, change.Step); break;
+                    case "set-tag-role": journal.ChangeTagRole(tag, change.Value); break;
                     case "header-scope": journal.HeaderScope(tag, change.Value); break;
                     case "cell-span": journal.CellSpan(tag, change.RowSpan, change.ColSpan); break;
                     case "cell-headers": journal.CellHeaders(tag, change.Value); break;
@@ -432,6 +439,7 @@ namespace Pagivault.Windows
                     case "reparent-leaf": journal.ReparentLeaf(tag, ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration)); break;
                     case "wrap-leaf": journal.WrapLeaf(tag, change.Value); break;
                     case "unwrap-container": journal.UnwrapContainer(tag); break;
+                    case "remove-empty-container": journal.RemoveEmptyContainer(tag); break;
                     case "move": journal.Move(tag, change.Step); break;
                     case "move-before": case "move-after":
                         journal.MoveRelative(tag, ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration), change.Kind == "move-after");

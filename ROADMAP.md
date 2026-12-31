@@ -1,6 +1,6 @@
 # Pagivault roadmap
 
-Pagivault 1.4.0 adds semantic HTML preview, local read-aloud, and reading-order comparison. The [changelog](CHANGELOG.md) records shipped features.
+Pagivault 1.5.0 adds tag role editing, empty tag removal, and inspectors for associated files, attributes, and role mappings. The [changelog](CHANGELOG.md) records shipped features.
 
 ## Release cadence
 
@@ -14,7 +14,7 @@ Feature counts below start after 1.3.2. Minor versions track release batches. Th
 
 | Version | Release milestone |
 | --- | --- |
-| **1.3.2** | Current public baseline |
+| **1.3.2** | Starting point for the five-feature cadence |
 | **1.4.0** | Features 1–5 |
 | **1.5.0** | Features 6–10 |
 | **1.6.0** | Features 11–15 |
@@ -22,7 +22,7 @@ Feature counts below start after 1.3.2. Minor versions track release batches. Th
 | **1.8.0** | Features 21–25 |
 | **1.9.0** | Features 26–30 |
 | **1.10.0** | Features 31–35 |
-| **1.11.0 and later 1.x minors** | Continue advancing the minor number for each batch of five |
+| **1.11.0 and later 1.x minors** | For minor number M, ship features 5(M - 4) + 1 through 5(M - 3) |
 | **2.0.0** | All 683 original items implemented and their acceptance checks verified. This release closes the final batch, including a batch with fewer than five features. |
 
 ## Roadmap workstreams

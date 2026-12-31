@@ -19,7 +19,7 @@ namespace Pagivault.Windows
         private readonly Dictionary<int, string> changes = new Dictionary<int, string>();
         private readonly Dictionary<string, Action<ClassicPdf>> expectations = new Dictionary<string, Action<ClassicPdf>>();
         private readonly Dictionary<int, List<PdfValue>> orders = new Dictionary<int, List<PdfValue>>();
-        private readonly Dictionary<int, string> headingRoles = new Dictionary<int, string>();
+        private readonly Dictionary<int, string> changedRoles = new Dictionary<int, string>();
         private readonly Dictionary<int, PdfValue> modifiedGrids = new Dictionary<int, PdfValue>();
         private readonly Dictionary<int, int> repairedMcids = new Dictionary<int, int>();
         private readonly HashSet<int> removedContainers = new HashSet<int>();
@@ -174,16 +174,66 @@ namespace Pagivault.Windows
         {
             if (level < 1 || level > 6) throw new InvalidDataException("Choose a heading level from 1 to 6.");
             var proposed = "H" + level.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            if (!IsHeading(tag.Dictionary.Get("S").Text) || !source.CanUseStandardRole(tag, proposed))
+            if (!IsHeading(PendingDictionary(tag.Reference, tag.Dictionary).Get("S").Text) || !source.CanUseStandardRole(tag, proposed))
                 throw new InvalidDataException("Select an existing standard H1–H6 tag outside custom role mappings and namespaces.");
+            SetRole(tag, proposed);
+        }
+
+        private static readonly string[] TextRoles = { "P", "H", "H1", "H2", "H3", "H4", "H5", "H6" };
+        private static readonly string[] SectionRoles = { "Part", "Art", "Sect", "Div" };
+        private static readonly HashSet<string> InlineRoles = new HashSet<string>(StringComparer.Ordinal) {
+            "Span", "Link", "Quote", "Reference", "Code", "Lbl", "RB", "RT", "RP"
+        };
+
+        internal static string[] CompatibleRoleChoices(string role)
+        {
+            var family = TextRoles.Contains(role) ? TextRoles : SectionRoles.Contains(role) ? SectionRoles : new string[0];
+            return family.Where(candidate => candidate != role).ToArray();
+        }
+
+        internal void ChangeTagRole(PdfTag tag, string proposed)
+        {
+            var dictionary = PendingDictionary(tag.Reference, tag.Dictionary);
+            string current = dictionary.Get("S").Text;
+            if (!CompatibleRoleChoices(current).Contains(proposed) || !source.CanUseStandardRole(tag, proposed))
+                throw new InvalidDataException("Choose a compatible standard role outside custom role mappings and namespaces.");
+            if (dictionary.Get("A") != null || dictionary.Get("C") != null)
+                throw new InvalidDataException("Review the tag's attributes and class assignments before changing its role.");
+
+            var parentRef = dictionary.Get("P");
+            var parent = ResolveTag(parentRef);
+            bool groupParent = parent != null && (CanReorderChildren(parent.Role) || parent.Role == "Art") &&
+                source.CanUseStandardRole(parent, parent.Role);
+            if (!groupParent && !ClassicPdf.Same(parentRef, source.StructureRootReference))
+                throw new InvalidDataException("Choose a tag under a standard document or section group.");
+            if (TextRoles.Contains(current))
+            {
+                if (Flatten(tag.Children).Any(child => !InlineRoles.Contains(child.Role) ||
+                    !source.CanUseStandardRole(child, child.Role)))
+                    throw new InvalidDataException("A text role change requires standard inline descendants.");
+            }
+            else
+            {
+                var kids = source.Dereference(dictionary.Get("K"));
+                var references = kids != null && kids.Items != null ? kids.Items.ToArray() :
+                    dictionary.Get("K") == null ? new PdfValue[0] : new[] { dictionary.Get("K") };
+                var known = new HashSet<string>(Flatten(source.Tags).Select(child => DocumentAnalysis.ObjectLabel(child.Reference)), StringComparer.Ordinal);
+                if (references.Any(reference => reference.Kind != "reference" || !known.Contains(DocumentAnalysis.ObjectLabel(reference))))
+                    throw new InvalidDataException("A section role change requires structure children without direct marked content.");
+            }
+            SetRole(tag, proposed);
+        }
+
+        private void SetRole(PdfTag tag, string proposed)
+        {
             Patch(tag.Reference, tag.Dictionary, "S", "/" + proposed);
-            headingRoles[tag.Reference.Number] = proposed;
+            changedRoles[tag.Reference.Number] = proposed;
             expectations[tag.Reference.Number + ":S"] = copy =>
             {
                 var saved = copy.Resolve(tag.Reference);
                 if (!ClassicPdf.Named(saved.Get("S"), proposed) ||
                     new[] { "K", "Pg" }.Any(key => RawValue(copy, saved, key) != RawValue(source, tag.Dictionary, key)))
-                    throw new InvalidDataException("The heading role or its original content association did not survive reopening.");
+                    throw new InvalidDataException("The structure role or its original content association did not survive reopening.");
             };
         }
 
@@ -866,6 +916,34 @@ namespace Pagivault.Windows
             };
         }
 
+        internal void RemoveEmptyContainer(PdfTag tag)
+        {
+            var preview = Preview();
+            var tags = Flatten(preview.Tags).ToArray();
+            var container = tags.FirstOrDefault(item => ClassicPdf.Same(item.Reference, tag.Reference));
+            var children = container == null ? null : container.Dictionary.Get("K");
+            if (container == null || !new[] { "Part", "Art", "Sect", "Div" }.Contains(container.Role) ||
+                !ClassicPdf.Named(container.Dictionary.Get("S"), container.Role) ||
+                !preview.CanUseStandardRole(container, container.Role) || container.Children.Count != 0 ||
+                (children != null && (children.Items == null || children.Items.Count != 0)) ||
+                container.Dictionary.Entries.Keys.Except(new[] { "Type", "S", "P", "Pg", "K" }).Any())
+                throw new InvalidDataException("Choose an empty standard section container with no extra attributes.");
+
+            var parent = tags.FirstOrDefault(item => ClassicPdf.Same(item.Reference, container.Dictionary.Get("P")));
+            if (parent == null || !new[] { "Document", "Part", "Art", "Sect", "Div" }.Contains(parent.Role) ||
+                !ClassicPdf.Named(parent.Dictionary.Get("S"), parent.Role) || !preview.CanUseStandardRole(parent, parent.Role))
+                throw new InvalidDataException("Empty containers must be under a supported structure parent.");
+
+            var siblings = SiblingOrder(parent);
+            int index = siblings.FindIndex(item => ClassicPdf.Same(item, container.Reference));
+            if (index < 0 || siblings.Count(item => ClassicPdf.Same(item, container.Reference)) != 1)
+                throw new InvalidDataException("The selected container must have a unique sibling position.");
+            preview.RequireOnlyContainerLinks(container.Reference, parent.Reference, null);
+            siblings.RemoveAt(index);
+            SetSiblingOrder(parent, siblings);
+            removedContainers.Add(container.Reference.Number);
+        }
+
         internal void UnwrapContainer(PdfTag tag)
         {
             var preview = Preview();
@@ -955,21 +1033,20 @@ namespace Pagivault.Windows
             foreach (var check in expectations.Values) check(reopened);
             VerifyTableGrids(reopened);
             var tags = Flatten(reopened.Tags).ToDictionary(tag => tag.Reference.Number);
+            if (removedContainers.Any(tags.ContainsKey))
+                throw new InvalidDataException("A removed structure container survived reopening.");
             foreach (var tag in Flatten(source.Tags))
             {
                 PdfTag saved;
-                if (removedContainers.Contains(tag.Reference.Number))
-                {
-                    if (tags.ContainsKey(tag.Reference.Number))
-                        throw new InvalidDataException("A removed structure container survived reopening.");
-                    continue;
-                }
+                if (removedContainers.Contains(tag.Reference.Number)) continue;
                 string role;
-                if (!headingRoles.TryGetValue(tag.Reference.Number, out role)) role = tag.Role;
+                if (!changedRoles.TryGetValue(tag.Reference.Number, out role)) role = tag.Role;
                 int mcid;
                 if (!repairedMcids.TryGetValue(tag.Reference.Number, out mcid)) mcid = tag.Mcid;
                 if (!tags.TryGetValue(tag.Reference.Number, out saved) ||
-                    !ClassicPdf.Same(tag.Reference, saved.Reference) || role != saved.Role || tag.Page != saved.Page || mcid != saved.Mcid)
+                    !ClassicPdf.Same(tag.Reference, saved.Reference) || role != saved.Role || tag.Page != saved.Page || mcid != saved.Mcid ||
+                    tag.FormMcid != saved.FormMcid || ((tag.FormStream != null || saved.FormStream != null) &&
+                        !ClassicPdf.Same(tag.FormStream, saved.FormStream)))
                     throw new InvalidDataException("Tag identity or content association changed during export.");
             }
             using (var renderer = await WindowsRenderer.Open(candidate))

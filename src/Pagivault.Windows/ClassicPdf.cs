@@ -457,7 +457,7 @@ namespace Pagivault.Windows
             return RawPrefix(value, int.MaxValue);
         }
 
-        private static string RawPrefix(PdfValue value, int limit)
+        internal static string RawPrefix(PdfValue value, int limit)
         {
             return PdfSyntax.Bytes.GetString(value.Buffer, value.Start, Math.Min(limit, value.End - value.Start));
         }
@@ -738,6 +738,13 @@ namespace Pagivault.Windows
         {
             var bytes = PageContentBytes(index);
             return bytes == null ? null : new PdfSyntax(bytes, 0, bytes.Length);
+        }
+
+        internal PdfValue StreamDictionary(PdfValue reference, out int encodedLength)
+        {
+            var entry = Entry(reference);
+            encodedLength = entry.StreamLength;
+            return entry.StreamOffset < 0 ? null : entry.Value;
         }
 
         internal byte[] DecodedStream(PdfValue reference, int maximum)

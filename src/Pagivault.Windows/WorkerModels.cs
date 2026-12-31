@@ -631,6 +631,30 @@ namespace Pagivault.Windows
             return WorkerWire.Request<MarkedContentReport>("marked-content", request, source, null, cancellation);
         }
 
+        internal Task<TagRoleMapReport> ReadTagRoleMap(int number, int generation, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Number = number;
+            request.Generation = generation;
+            return WorkerWire.Request<TagRoleMapReport>("tag-role-map", request, source, null, cancellation);
+        }
+
+        internal Task<StructureAttributeReport> ReadTagAttributes(int number, int generation, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Number = number;
+            request.Generation = generation;
+            return WorkerWire.Request<StructureAttributeReport>("tag-attributes", request, source, null, cancellation);
+        }
+
+        internal Task<AssociatedFileReport> ReadTagAssociatedFiles(int number, int generation, CancellationToken cancellation)
+        {
+            var request = Current();
+            request.Number = number;
+            request.Generation = generation;
+            return WorkerWire.Request<AssociatedFileReport>("tag-associated-files", request, source, null, cancellation);
+        }
+
         internal Task<OrphanTagReport> ReadOrphanTags(CancellationToken cancellation)
         {
             return WorkerWire.Request<OrphanTagReport>("orphan-tags", Current(), source, null, cancellation);

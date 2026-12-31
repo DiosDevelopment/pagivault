@@ -61,6 +61,7 @@ To restore a missing mapping, select the affected tag and choose **Edit → Rest
 - Select a standard leaf tag with a resolved page MCID. Choose **Edit → Move tag to a container…**, then enter the object number and optional generation of an existing Sect or Div on the same page. Pagivault appends the tag to that container's children.
 - Choose **Edit → Wrap tag in a new container…** and enter **Sect** or **Div** to create a container at the leaf's current position. The child keeps its object number and marked-content relationship. Save and reopen a verified copy before using a newly created container as the target of a separate move.
 - Select an existing Sect or Div and choose **Edit → Unwrap single-child container** to remove it from the logical tree and keep its child in place. Pagivault accepts a container with one marked-content leaf, no extra attributes and no outside reference. An incremental save retains the earlier PDF revision.
+- Select an empty Part, Art, Sect, or Div and choose **Edit → Remove empty section tag**. The edit preserves its siblings and page content. Pagivault requires a supported structure parent and refuses containers with extra attributes or outside references. The CLI equivalent is `remove-empty-tag <file.pdf> <new.pdf> <container-number> [generation]`. An incremental save retains the earlier PDF revision.
 
 ### Inspect marked content
 
@@ -124,6 +125,22 @@ Use **View** for thumbnails, zoom, rotation and PDF text search. Tagged document
 Choose **View → Expand or collapse structure by category…** to open or close matching branches. Categories use resolved tag roles, including headings, tables, lists, figures, links, form fields and sections.
 
 Choose **View → Find tag type…** to search exact authored types or mapped roles, such as `Diagram` or `Figure`. Select a result to navigate to the tag and its associated page. Use **Edit → Change multiple heading levels…** to select up to 100 numbered headings and assign one level in a single undoable operation.
+
+### Inspect tag attributes and role mappings
+
+Select a structure tag and choose **Tools → Inspect tag attributes** to view its authored attribute records. The Inspector shows the owner, class, PDF syntax, and revision when present. Choose **Tools → Inspect tag role mapping** to follow the tag's authored role through the document's RoleMap or PDF 2.0 namespace maps. The Inspector shows each step and identifies cycles and unreadable references.
+
+The CLI commands are `tag-attributes <file.pdf> <tag-number> [generation]` and `tag-role-map <file.pdf> <tag-number> [generation]`. They return a versioned JSON report and use exit code 1 when the report is incomplete.
+
+### Inspect a tag's associated files
+
+Select a tag in the Structure pane, then choose **Tools → Inspect tag associated files**. The Inspector lists the file specification, authored relationship, file name, and available embedded stream metadata. External file references appear as text. Pagivault reads the PDF metadata without opening referenced files or extracting embedded data. For a JSON report, run `tag-associated-files <file.pdf> <tag-number> [generation]`. Exit code 1 means the report contains unreadable or truncated evidence.
+
+### Change a standard tag role
+
+Select a tag in the Structure pane and choose **Edit → Change tag role**. This works between compatible text roles (`P`, `H`, and `H1`–`H6`) or compatible section roles (`Part`, `Art`, `Sect`, and `Div`). For example, change a paragraph that introduces a section to an `H2` without changing its visible text. A tag with custom mappings, namespaces, explicit attributes, class assignments, or unsupported structure may require separate remediation.
+
+The draft keeps the same structure object, children, and marked-content references. Use **Undo** or **Save verified copy** after checking the new role. The CLI equivalent is `set-tag-role <file.pdf> <new.pdf> <tag[:generation]> <role>`.
 
 ### Preview reading order and export semantic HTML
 

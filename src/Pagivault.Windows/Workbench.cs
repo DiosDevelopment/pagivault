@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -354,6 +355,7 @@ namespace Pagivault.Windows
             edits.DropDownItems.Add(new ToolStripSeparator());
             AddMenu(edits, "Figure &description", EditFigure);
             AddMenu(edits, "Change &heading level…", EditHeadingLevel);
+            AddMenu(edits, "Change tag &role…", EditTagRole);
             AddMenu(edits, "Change multiple heading levels…", EditHeadingLevels);
             AddMenu(edits, "Change table header &scope…", EditHeaderScope);
             AddMenu(edits, "Change table cell &span…", EditCellSpan);
@@ -371,6 +373,7 @@ namespace Pagivault.Windows
             AddMenu(edits, "Move tag to a &container…", ReparentStructureLeaf);
             AddMenu(edits, "Wrap tag in a new container…", WrapStructureLeaf);
             AddMenu(edits, "Unwrap single-child container", UnwrapStructureContainer);
+            AddMenu(edits, "Remove empty section tag", RemoveEmptyStructureContainer);
             AddMenu(edits, "Tag replacement text (&ActualText)", EditActualText);
             AddMenu(edits, "Document &language", EditLanguage);
             AddMenu(edits, "Move tag &earlier", () => MoveSelection(-1));
@@ -421,6 +424,9 @@ namespace Pagivault.Windows
             AddMenu(assist, "Review annotation keyboard sequence…", ReviewAnnotationKeyboardOrder);
             AddMenu(assist, "Inspect page &marked content", InspectMarkedContent);
             AddMenu(assist, "Find orphaned structure tags", InspectOrphanTags);
+            AddMenu(assist, "Inspect tag associated files", InspectTagAssociatedFiles);
+            AddMenu(assist, "Inspect tag attributes", InspectTagAttributes);
+            AddMenu(assist, "Inspect tag role mapping", InspectTagRoleMap);
             AddMenu(assist, "&Compare accessibility findings…", PickFindingsBaseline);
             AddMenu(assist, "Run accessibility &review profile…", PickReviewProfile);
             AddMenu(assist, "Privacy &inspection", ShowPrivacy);
@@ -431,6 +437,7 @@ namespace Pagivault.Windows
             var context = new ContextMenuStrip();
             AddMenu(context.Items, "Figure description", EditFigure);
             AddMenu(context.Items, "Change heading level…", EditHeadingLevel);
+            AddMenu(context.Items, "Change tag role…", EditTagRole);
             AddMenu(context.Items, "Change table header scope…", EditHeaderScope);
             AddMenu(context.Items, "Change table cell span…", EditCellSpan);
             AddMenu(context.Items, "Assign table headers…", EditCellHeaders);
@@ -444,6 +451,7 @@ namespace Pagivault.Windows
             AddMenu(context.Items, "Move tag to a container…", ReparentStructureLeaf);
             AddMenu(context.Items, "Wrap tag in a new container…", WrapStructureLeaf);
             AddMenu(context.Items, "Unwrap single-child container", UnwrapStructureContainer);
+            AddMenu(context.Items, "Remove empty section tag", RemoveEmptyStructureContainer);
             AddMenu(context.Items, "Tag replacement text (ActualText)", EditActualText);
             context.Items.Add(new ToolStripSeparator());
             AddMenu(context.Items, "Move tag earlier", () => MoveSelection(-1));
@@ -2390,6 +2398,48 @@ namespace Pagivault.Windows
             await ApplyEdit(new WorkerEdit { Kind = "heading-level", Number = tag.Number, Generation = tag.Generation, Step = level });
         }
 
+        private async Task EditTagRole()
+        {
+            if (busy || !CanInspect) return;
+            var tag = selected;
+            var choices = tag == null || tag.Role != tag.Type ? new string[0] : PdfEdits.CompatibleRoleChoices(tag.Type);
+            if (choices.Length == 0)
+            {
+                status.Text = "Select a standard paragraph, heading or section tag.";
+                return;
+            }
+            string role;
+            using (var dialog = new Form { Text = "Change tag role", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(395, 113), FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false, MinimizeBox = false, Font = Font, ShowInTaskbar = false })
+            {
+                var controls = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(10),
+                    FlowDirection = FlowDirection.TopDown, WrapContents = false };
+                var rolePicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 360,
+                    AccessibleName = "New structure role" };
+                rolePicker.Items.AddRange(choices);
+                var buttons = new FlowLayoutPanel { AutoSize = true };
+                var apply = new Button { Text = "Apply", AutoSize = true, Enabled = false, DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+                rolePicker.SelectedIndexChanged += delegate { apply.Enabled = rolePicker.SelectedIndex >= 0; };
+                buttons.Controls.AddRange(new Control[] { apply, cancel });
+                controls.Controls.AddRange(new Control[] {
+                    new Label { Text = "Current role /" + tag.Type + "    " + tag.Number + " " + tag.Generation + " R", AutoSize = true },
+                    rolePicker, buttons
+                });
+                dialog.Controls.Add(controls);
+                dialog.ActiveControl = rolePicker;
+                dialog.AcceptButton = apply;
+                dialog.CancelButton = cancel;
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                role = rolePicker.SelectedItem as string;
+            }
+            if (role != null)
+                await ApplyEdit(new WorkerEdit { Kind = "set-tag-role", Number = tag.Number, Generation = tag.Generation, Value = role });
+        }
+
         private async Task EditHeadingLevels()
         {
             if (busy || !CanInspect) return;
@@ -2852,6 +2902,98 @@ namespace Pagivault.Windows
             });
         }
 
+        private Task InspectTagRoleMap()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null)
+            {
+                status.Text = "Select a structure tag to inspect its role mapping.";
+                return Task.FromResult(0);
+            }
+            return Perform("Following tag role mappings…", async delegate
+            {
+                var report = await document.ReadTagRoleMap(tag.Number, tag.Generation, Token);
+                var lines = new List<string> { "Tag " + report.Tag };
+                if (report.TerminalRole != null) lines.Add("Terminal role /" + report.TerminalRole);
+                lines.Add("");
+                lines.AddRange(report.Path.Select(step => "/" + step.Role +
+                    (step.Namespace == null ? "" : "  ·  " + step.Namespace) +
+                    (step.NamespaceObject == null ? "" : "  ·  Namespace object " + step.NamespaceObject) +
+                    (step.MapObject == null ? "" : "  ·  Role map object " + step.MapObject)));
+                if (report.Issue != null) lines.Add(report.Issue);
+                SetDetails("Tag role mapping", string.Join(Environment.NewLine, lines));
+                status.Text = report.Complete ? "Tag role mapping inspected." : "Tag role mapping inspection incomplete.";
+            });
+        }
+
+        private Task InspectTagAttributes()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null)
+            {
+                status.Text = "Select a structure tag to inspect its attributes.";
+                return Task.FromResult(0);
+            }
+            return Perform("Inspecting tag attributes…", async delegate
+            {
+                var report = await document.ReadTagAttributes(tag.Number, tag.Generation, Token);
+                var lines = new List<string> { "Tag " + report.Tag + "  ·  " + report.Attributes.Length + " authored attributes" };
+                if (report.TagRevision.HasValue) lines.Add("Tag revision " + report.TagRevision.Value);
+                foreach (var row in report.Attributes)
+                {
+                    string label = "/" + row.Source + " entry " + row.Slot;
+                    if (row.ClassName != null) label += "  ·  Class " + row.ClassName;
+                    if (row.Owner != null) label += "  ·  Owner " + row.Owner;
+                    if (row.Revision.HasValue) label += "  ·  Revision " + row.Revision.Value;
+                    if (row.Object != null) label += "  ·  " + row.Object;
+                    lines.Add("");
+                    lines.Add(label);
+                    lines.Add(row.Syntax);
+                }
+                if (report.Issues.Length != 0)
+                {
+                    lines.Add("");
+                    lines.AddRange(report.Issues);
+                }
+                SetDetails("Tag attributes", string.Join(Environment.NewLine, lines));
+                status.Text = report.Complete ? "Tag attributes inspected." : "Tag attribute inspection incomplete.";
+            });
+        }
+
+        private Task InspectTagAssociatedFiles()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null)
+            {
+                status.Text = "Select a structure tag to inspect its associated files.";
+                return Task.FromResult(0);
+            }
+            return Perform("Inspecting tag associated files…", async delegate
+            {
+                var report = await document.ReadTagAssociatedFiles(tag.Number, tag.Generation, Token);
+                string summary = report.DeclaredCount.HasValue
+                    ? report.DeclaredCount.Value + " associated file entries for " + report.Tag
+                    : "Unreadable associated files for " + report.Tag;
+                var rows = report.Files.Select(file =>
+                {
+                    var lines = new List<string> { file.Slot + ". " + (file.FileName ?? "(file name unavailable)"),
+                        (file.Specification ?? "Direct entry") + "  ·  " + file.Storage.Replace('-', ' ') };
+                    if (file.Relationship != null) lines.Add("Relationship /" + file.Relationship);
+                    if (file.Description != null) lines.Add(file.Description);
+                    lines.AddRange(file.Streams.Select(stream => "/" + stream.Key + "  " + stream.Object + "  " +
+                        (stream.MediaType ?? "Media type unavailable") + "  " + stream.EncodedBytes + " encoded bytes"));
+                    lines.AddRange(file.Issues);
+                    return string.Join(Environment.NewLine, lines);
+                });
+                SetDetails("Tag associated files", summary + (report.Note == null ? "" : Environment.NewLine + report.Note) +
+                    Environment.NewLine + Environment.NewLine + string.Join(Environment.NewLine + Environment.NewLine, rows));
+                status.Text = report.Complete ? summary : "Associated file inspection incomplete.";
+            });
+        }
+
         private Task InspectOrphanTags()
         {
             if (busy || !CanInspect) return Task.FromResult(0);
@@ -3043,6 +3185,19 @@ namespace Pagivault.Windows
             }
             return EnterEdit("New container role (Sect or Div)", "Sect",
                 role => new WorkerEdit { Kind = "wrap-leaf", Number = tag.Number, Generation = tag.Generation, Value = role });
+        }
+
+        private Task RemoveEmptyStructureContainer()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var tag = selected;
+            if (tag == null || tag.Children.Length != 0 || tag.Role != tag.Type ||
+                !new[] { "Part", "Art", "Sect", "Div" }.Contains(tag.Type))
+            {
+                status.Text = "Select an empty standard section tag.";
+                return Task.FromResult(0);
+            }
+            return ApplyEdit(new WorkerEdit { Kind = "remove-empty-container", Number = tag.Number, Generation = tag.Generation });
         }
 
         private Task UnwrapStructureContainer()
@@ -3856,6 +4011,72 @@ namespace Pagivault.Windows
             var reopened = await SandboxDocument.Open(ClassicPdf.ReadFile(destination), CancellationToken.None);
             if (reopened.Snapshot.Tags[0].Children[1].Alt != "Teal figure")
                 throw new InvalidDataException("The desktop edit session did not survive isolated export.");
+            foreach (var inspection in new[] { "tag-attributes.pdf", "tag-role-map-namespaces.pdf" })
+            {
+                var path = Path.Combine(folder, inspection);
+                if (!File.Exists(path)) continue;
+                await LoadDocument(path);
+                choosingTag = true;
+                try { tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 7); }
+                finally { choosingTag = false; }
+                await UpdateSelection();
+                if (inspection == "tag-attributes.pdf")
+                {
+                    await InspectTagAttributes();
+                    if (!details.Text.Contains("Class /PrintClass") || !details.Text.Contains("Owner /Layout") ||
+                        !details.Text.Contains("Revision 2") || !details.Text.Contains("/TextAlign /Center"))
+                        throw new InvalidDataException("Desktop tag attribute evidence is incomplete.");
+                }
+                else
+                {
+                    await InspectTagRoleMap();
+                    if (!details.Text.Contains("Terminal role /Document") || !details.Text.Contains("/Intermediate") ||
+                        !details.Text.Contains("Namespace object 42 0 R") || !details.Text.Contains("urn:pagivault:target"))
+                        throw new InvalidDataException("Desktop role mapping evidence is incomplete.");
+                }
+                if (document.Count != 0) throw new InvalidDataException("Tag inspection changed the draft.");
+                await CloseTab();
+                if (activeTab != first) await ActivateTab(first);
+                Console.WriteLine("Desktop tag inspection passed " + inspection);
+            }
+            var associatedFiles = Path.Combine(folder, "tag-associated-files.pdf");
+            if (File.Exists(associatedFiles))
+            {
+                await LoadDocument(associatedFiles);
+                choosingTag = true;
+                try { tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 7); }
+                finally { choosingTag = false; }
+                await UpdateSelection();
+                await InspectTagAssociatedFiles();
+                if (!details.Text.Contains("Totals Ω.csv") || !details.Text.Contains("Relationship /Data") ||
+                    !details.Text.Contains("text/csv") || !details.Text.Contains("external reference") || document.Count != 0)
+                    throw new InvalidDataException("Desktop associated-file inspection omitted read-only tag metadata.");
+                await CloseTab();
+                if (activeTab != first) await ActivateTab(first);
+                Console.WriteLine("Desktop tag associated files passed read-only Unicode, relationship and media type inspection.");
+            }
+            var emptyContainer = Path.Combine(folder, "tag-reparent-source.pdf");
+            if (File.Exists(emptyContainer))
+            {
+                await LoadDocument(emptyContainer);
+                choosingTag = true;
+                try { tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 24); }
+                finally { choosingTag = false; }
+                await UpdateSelection();
+                await RemoveEmptyStructureContainer();
+                if (Nodes(tree.Nodes).Any(node => ((TagSnapshot)node.Tag).Number == 24) || document.Count != 1)
+                    throw new InvalidDataException("Desktop empty tag removal failed.");
+                await ChangeHistory(false);
+                if (!Nodes(tree.Nodes).Any(node => ((TagSnapshot)node.Tag).Number == 24))
+                    throw new InvalidDataException("Undo did not restore the empty container.");
+                await ChangeHistory(true);
+                if (Nodes(tree.Nodes).Any(node => ((TagSnapshot)node.Tag).Number == 24))
+                    throw new InvalidDataException("Redo did not remove the empty container.");
+                await ChangeHistory(false);
+                await CloseTab();
+                if (activeTab != first) await ActivateTab(first);
+                Console.WriteLine("Desktop empty section tag removal passed Undo and Redo.");
+            }
             var wrapped = Path.Combine(folder, "tag-wrapped.pdf");
             if (File.Exists(wrapped))
             {
@@ -4345,6 +4566,22 @@ namespace Pagivault.Windows
             }, ComparePageReadingOrders);
             if (!compared || selected == null || selected.Number != target || selected.Page != 1 || document.Count != 0)
                 throw new InvalidDataException("Reading-order comparison did not expose the independent ranks or navigate to the selected tag.");
+            choosingTag = true;
+            try { tree.SelectedNode = Nodes(tree.Nodes).First(node => ((TagSnapshot)node.Tag).Role == "H1"); }
+            finally { choosingTag = false; }
+            await UpdateSelection();
+            await UseSmokeDialog("Change tag role", dialog =>
+            {
+                var picker = dialog.Controls.OfType<FlowLayoutPanel>().Single().Controls.OfType<ComboBox>().Single();
+                picker.SelectedItem = "P";
+                ((Button)dialog.AcceptButton).PerformClick();
+            }, EditTagRole);
+            if (document.Count != 1 || selected == null || selected.Role != "P")
+                throw new InvalidDataException("The role editor did not update the selected structure tag.");
+            await ChangeHistory(false);
+            if (document.Count != 0 || selected == null || selected.Role != "H1")
+                throw new InvalidDataException("Undo did not restore the original role.");
+            Console.WriteLine("Desktop tag role editing passed role selection and Undo.");
             await CloseTab();
             if (activeTab != originalTab) await ActivateTab(originalTab);
             Console.WriteLine("Desktop authored reading order passed rendered drag, page navigation, draft synchronization and Undo.");
