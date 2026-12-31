@@ -700,14 +700,21 @@ namespace Pagivault.Windows
             }
         }
 
-        internal void RequireOnlyContainerLinks(PdfValue container, PdfValue parent, PdfValue child)
+        internal void RequireOnlyContainerLinks(PdfValue container, PdfValue parent, IEnumerable<PdfValue> children)
         {
+            var kids = Resolve(parent).Get("K");
+            var indirectArray = kids != null && kids.Kind == "reference" && Resolve(kids).Items != null ? kids : null;
             foreach (var entry in ActiveValues())
             {
+                bool parentKids = Same(entry.Item1, parent) && entry.Item2 == "K";
+                if (Same(entry.Item3, indirectArray) && !parentKids)
+                    throw new InvalidDataException("An outside object also references the parent child array.");
                 if (!Same(entry.Item3, container)) continue;
-                if ((Same(entry.Item1, parent) && entry.Item2 == "K") ||
-                    (Same(entry.Item1, child) && entry.Item2 == "P")) continue;
-                throw new InvalidDataException("An object outside the parent and child links also references this container.");
+                if (parentKids || (Same(entry.Item1, indirectArray) && entry.Item2 == null) ||
+                    (entry.Item2 == "P" && children.Any(child => Same(entry.Item1, child)))) continue;
+                throw new InvalidDataException("The container has an outside reference from " +
+                    (entry.Item1 == null ? "trailer" : DocumentAnalysis.ObjectLabel(entry.Item1)) +
+                    (entry.Item2 == null ? "." : " /" + entry.Item2 + "."));
             }
         }
 

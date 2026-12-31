@@ -16,9 +16,9 @@ namespace Pagivault.Windows
         {
             return new[] { "inspect", "image-info", "pdf-image-dpi", "chapters", "add-chapter", "structure", "validate", "batch", "diff", "privacy", "diagnose", "repair-eof", "suggest", "export", "mark",
                 "text-areas", "replace-text", "ocr-text", "replace-ocr-text", "make-ocr-copy", "searchable-ocr", "auto-tag-preview", "auto-tag", "objects", "object",
-                "compare-findings", "set-heading-level", "set-tag-role", "set-header-scope", "table-grid", "set-cell-span", "parent-tree", "form-owners", "annotation-owners", "marked-content", "repair-parent-owner", "repair-form-owner", "repair-annotation-owner",
-                "move-tag", "reparent-tag", "wrap-tag", "unwrap-tag", "remove-empty-tag", "set-cell-headers", "set-heading-levels", "orphan-tags", "tag-associated-files", "tag-attributes", "tag-role-map", "associate-link-annotation", "move-link-annotation",
-                "set-link-alt", "set-link-description", "annotation-order", "set-tab-order", "move-annotation-tab", "form-accessibility", "repair-widget-association", "find-tag-type", "validate-profile", "semantic-preview", "speech-preview", "tagged-order-page", "compare-reading-order", "export-semantic-html", "export-table", "--help" }.Contains(command);
+                "compare-findings", "set-heading-level", "set-tag-role", "replace-tag-roles", "set-header-scope", "table-grid", "set-cell-span", "parent-tree", "form-owners", "annotation-owners", "marked-content", "repair-parent-owner", "repair-form-owner", "repair-annotation-owner",
+                "move-tag", "reparent-tag", "split-tag-section", "merge-tag-sections", "wrap-tag", "unwrap-tag", "remove-empty-tag", "set-cell-headers", "set-heading-levels", "orphan-tags", "tag-associated-files", "tag-attributes", "tag-role-map", "associate-link-annotation", "move-link-annotation",
+                "set-link-alt", "set-link-description", "annotation-order", "set-tab-order", "move-annotation-tab", "form-accessibility", "repair-widget-association", "find-tag-type", "validate-profile", "semantic-preview", "speech-preview", "tagged-order-page", "compare-reading-order", "document-reading-order", "export-semantic-html", "export-table", "--help" }.Contains(command);
         }
 
         internal static string Json(object value)
@@ -34,6 +34,7 @@ namespace Pagivault.Windows
             Console.WriteLine("       Pagivault-Cli object <file.pdf> <object-number> [generation]");
             Console.WriteLine("       Pagivault-Cli set-heading-level <file.pdf> <new.pdf> <object-number> <level> [generation]");
             Console.WriteLine("       Pagivault-Cli set-tag-role <file.pdf> <new.pdf> <tag[:generation]> <role>");
+            Console.WriteLine("       Pagivault-Cli replace-tag-roles <file.pdf> <new.pdf> <authored-role> <new-role>");
             Console.WriteLine("       Pagivault-Cli set-heading-levels <file.pdf> <new.pdf> <level> <heading-list>");
             Console.WriteLine("       Pagivault-Cli set-header-scope <file.pdf> <new.pdf> <object-number> Row|Column|Both [generation]");
             Console.WriteLine("       Pagivault-Cli table-grid <file.pdf> <table-number> [generation]");
@@ -60,6 +61,8 @@ namespace Pagivault.Windows
             Console.WriteLine("       Pagivault-Cli set-link-description <file.pdf> <new.pdf> <link-tag[:generation]> <annotation[:generation]> <text>");
             Console.WriteLine("       Pagivault-Cli move-tag <file.pdf> <new.pdf> <tag-number> before|after <sibling-number> [tag-generation] [sibling-generation]");
             Console.WriteLine("       Pagivault-Cli reparent-tag <file.pdf> <new.pdf> <tag-number> <parent-number> [tag-generation] [parent-generation]");
+            Console.WriteLine("       Pagivault-Cli split-tag-section <file.pdf> <new.pdf> <section[:generation]> <first-moved-child[:generation]>");
+            Console.WriteLine("       Pagivault-Cli merge-tag-sections <file.pdf> <new.pdf> <section[:generation]> <following-section[:generation]>");
             Console.WriteLine("       Pagivault-Cli wrap-tag <file.pdf> <new.pdf> <tag-number> Sect|Div [generation]");
             Console.WriteLine("       Pagivault-Cli unwrap-tag <file.pdf> <new.pdf> <container-number> [generation]");
             Console.WriteLine("       Pagivault-Cli remove-empty-tag <file.pdf> <new.pdf> <container-number> [generation]");
@@ -79,6 +82,7 @@ namespace Pagivault.Windows
             Console.WriteLine("       Pagivault-Cli export-semantic-html <file.pdf> <new.html>");
             Console.WriteLine("       Pagivault-Cli tagged-order-page <file.pdf> <page>");
             Console.WriteLine("       Pagivault-Cli compare-reading-order <file.pdf> <page>");
+            Console.WriteLine("       Pagivault-Cli document-reading-order <file.pdf>");
             Console.WriteLine("       Pagivault-Cli export <file.pdf> <new.png|jpg|txt|html|docx> [--page N]");
             Console.WriteLine("       Pagivault-Cli mark <file.pdf> <new.pdf> --page N --note X Y \"text\" | --box X Y WIDTH HEIGHT");
             Console.WriteLine("       Mark coordinates are percentages from the top-left of the page.");
@@ -189,6 +193,12 @@ namespace Pagivault.Windows
                             Generation = args.Length == 4 ? ReadGeneration(args[3]) : 0 };
                         string inspection = args[0] == "object" ? "object-json" : "table-grid";
                         Console.WriteLine(WorkerWire.Text(await WorkerWire.Data(inspection, selected, ReadBytes(args[1]), cancellation)));
+                        return 0;
+                    case "replace-tag-roles":
+                        if (args.Length != 5 || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        await SaveStructureEdit(args[1], args[2],
+                            new WorkerEdit { Kind = "replace-tag-roles", FromRole = args[3], Value = args[4] }, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", fromRole = args[3], role = args[4] }));
                         return 0;
                     case "set-tag-role":
                         if (args.Length != 5 || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
@@ -305,6 +315,19 @@ namespace Pagivault.Windows
                         Console.WriteLine(Json(new { status = "verified", number = relocation.Number, generation = relocation.Generation,
                             parent = relocation.TargetNumber, parentGeneration = relocation.TargetGeneration }));
                         return 0;
+                    case "split-tag-section":
+                    case "merge-tag-sections":
+                        if (args.Length != 5 || !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
+                        var firstSection = ClassicPdf.ParseReferences(args[3], 1).Single();
+                        var boundary = ClassicPdf.ParseReferences(args[4], 1).Single();
+                        var sectionEdit = new WorkerEdit {
+                            Kind = args[0] == "split-tag-section" ? "split-section" : "merge-sections",
+                            Number = firstSection.Number, Generation = firstSection.Generation,
+                            TargetNumber = boundary.Number, TargetGeneration = boundary.Generation
+                        };
+                        await SaveStructureEdit(args[1], args[2], sectionEdit, cancellation);
+                        Console.WriteLine(Json(new { status = "verified", section = sectionEdit.Number, generation = sectionEdit.Generation }));
+                        return 0;
                     case "wrap-tag":
                         if (args.Length < 5 || args.Length > 6 ||
                             !string.Equals(Path.GetExtension(args[2]), ".pdf", StringComparison.OrdinalIgnoreCase)) break;
@@ -386,6 +409,12 @@ namespace Pagivault.Windows
                             new WorkerRequest { Page = ReadPage(args[2]) }, ReadBytes(args[1]), null, cancellation);
                         Console.WriteLine(Json(pageOrder));
                         return 0;
+                    case "document-reading-order":
+                        if (args.Length != 2) break;
+                        var documentOrder = await WorkerWire.Request<DocumentReadingOrder>("document-reading-order",
+                            new WorkerRequest(), ReadBytes(args[1]), null, cancellation);
+                        Console.WriteLine(Json(documentOrder));
+                        return documentOrder.Truncated ? 1 : 0;
                     case "compare-reading-order":
                         if (args.Length != 3) break;
                         var orderComparison = await WorkerWire.Request<ReadingOrderComparison>("compare-reading-order",

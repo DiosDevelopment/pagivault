@@ -356,6 +356,7 @@ namespace Pagivault.Windows
             AddMenu(edits, "Figure &description", EditFigure);
             AddMenu(edits, "Change &heading level…", EditHeadingLevel);
             AddMenu(edits, "Change tag &role…", EditTagRole);
+            AddMenu(edits, "Replace tag roles…", ReplaceTagRoles);
             AddMenu(edits, "Change multiple heading levels…", EditHeadingLevels);
             AddMenu(edits, "Change table header &scope…", EditHeaderScope);
             AddMenu(edits, "Change table cell &span…", EditCellSpan);
@@ -370,8 +371,10 @@ namespace Pagivault.Windows
             AddMenu(edits, "Edit link annotation description…", EditLinkAnnotationDescription);
             AddMenu(edits, "Change page tab order…", EditAnnotationTabOrder);
             AddMenu(edits, "Move annotation in tab order…", MoveAnnotationTabOrder);
-            AddMenu(edits, "Move tag to a &container…", ReparentStructureLeaf);
+            AddMenu(edits, "Move tag to a &container…", ReparentStructureTag);
             AddMenu(edits, "Wrap tag in a new container…", WrapStructureLeaf);
+            AddMenu(edits, "Split section before selected tag", SplitSectionBeforeSelection);
+            AddMenu(edits, "Merge section with next", MergeSectionWithNext);
             AddMenu(edits, "Unwrap single-child container", UnwrapStructureContainer);
             AddMenu(edits, "Remove empty section tag", RemoveEmptyStructureContainer);
             AddMenu(edits, "Tag replacement text (&ActualText)", EditActualText);
@@ -402,6 +405,7 @@ namespace Pagivault.Windows
             AddMenu(view, "Preview semantic HTML…", PreviewSemanticHtml);
             AddMenu(view, "Review &page reading order\u2026", ReviewTaggedPages);
             AddMenu(view, "Compare page reading orders…", ComparePageReadingOrders);
+            AddMenu(view, "Review document reading order…", ReviewDocumentReadingOrder);
             AddMenu(view, "Read tagged text &aloud…", () => ReadTaggedTextAloud());
             AddMenu(view, "PDF &chapters…", ShowChapters);
             AddMenu(view, "Fit &page", () => FitPage(false));
@@ -448,7 +452,9 @@ namespace Pagivault.Windows
             AddMenu(context.Items, "Move link annotation to selected tag…", () => BindLinkAnnotation(true));
             AddMenu(context.Items, "Edit link alternate text…", EditLinkAlternateText);
             AddMenu(context.Items, "Edit link annotation description…", EditLinkAnnotationDescription);
-            AddMenu(context.Items, "Move tag to a container…", ReparentStructureLeaf);
+            AddMenu(context.Items, "Move tag to a container…", ReparentStructureTag);
+            AddMenu(context.Items, "Split section before selected tag", SplitSectionBeforeSelection);
+            AddMenu(context.Items, "Merge section with next", MergeSectionWithNext);
             AddMenu(context.Items, "Wrap tag in a new container…", WrapStructureLeaf);
             AddMenu(context.Items, "Unwrap single-child container", UnwrapStructureContainer);
             AddMenu(context.Items, "Remove empty section tag", RemoveEmptyStructureContainer);
@@ -2059,6 +2065,77 @@ namespace Pagivault.Windows
             if (document.Count != initialCount) await ChangeDraft(() => Task.FromResult<DisplayPage>(null));
         }
 
+        private async Task ReviewDocumentReadingOrder()
+        {
+            if (busy || !CanInspect) return;
+            DocumentReadingOrder report = null;
+            await Perform("Reading document order…", async delegate
+            {
+                report = WorkerWire.Deserialize<DocumentReadingOrder>(await document.Text("document-reading-order", Token));
+            });
+            if (report == null) return;
+            if (report.Entries.Length == 0)
+            {
+                status.Text = "The document has no structure entries to review.";
+                return;
+            }
+
+            DocumentOrderEntry selection = null;
+            using (var dialog = new Form { Text = "Document reading order", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(820, 485), MinimumSize = new Size(600, 300), Font = Font, ShowInTaskbar = false })
+            {
+                var summary = new Label { Dock = DockStyle.Top, Height = 46, Padding = new Padding(8, 5, 8, 0),
+                    Text = report.Entries.Length + " entries  ·  " + report.PageCount + " document pages  ·  " +
+                        report.BackwardTransitions + " backward page changes" +
+                        (report.Truncated ? Environment.NewLine + "Showing the first 2,400 entries." : "") };
+                var list = new ListView { Dock = DockStyle.Fill, View = View.Details, MultiSelect = false, FullRowSelect = true,
+                    HideSelection = false, AccessibleName = "Authored document reading order by content page", Tag = "pane" };
+                list.Columns.Add("Order", 56);
+                list.Columns.Add("Page", 84);
+                list.Columns.Add("Tag", 80);
+                list.Columns.Add("Role", 90);
+                list.Columns.Add("Content", 300);
+                list.Columns.Add("Page change", 127);
+                foreach (var row in report.Entries)
+                    list.Items.Add(new ListViewItem(new[] { row.Position.ToString(), row.Page.HasValue ? row.Page.ToString() : "Unresolved",
+                        row.Number + " " + row.Generation + " R", "/" + row.Role,
+                        row.Kind + (row.Mcid.HasValue ? " MCID " + row.Mcid.Value : "") + (row.Scope == null ? "" : " · " + row.Scope),
+                        row.Backward ? "Backward" : row.PageChange ? "Forward" : "" }) { Tag = row });
+                var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 48, Padding = new Padding(8, 6, 8, 0) };
+                var go = new Button { Text = "&Go to entry", AutoSize = true, Enabled = false };
+                var close = new Button { Text = "&Close", AutoSize = true, DialogResult = DialogResult.Cancel };
+                footer.Controls.AddRange(new Control[] { go, close });
+                dialog.Controls.AddRange(new Control[] { list, summary, footer });
+                dialog.AcceptButton = go;
+                dialog.CancelButton = close;
+                dialog.ActiveControl = list;
+                list.SelectedIndexChanged += delegate { go.Enabled = list.SelectedItems.Count == 1; };
+                go.Click += delegate
+                {
+                    if (list.SelectedItems.Count != 1) return;
+                    selection = (DocumentOrderEntry)list.SelectedItems[0].Tag;
+                    dialog.DialogResult = DialogResult.OK;
+                };
+                list.ItemActivate += delegate { go.PerformClick(); };
+                dialog.Shown += delegate { list.Items[0].Selected = true; };
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                if (dialog.ShowDialog(this) != DialogResult.OK || selection == null) return;
+            }
+            var found = Nodes(tree.Nodes).FirstOrDefault(node => Same(node.Tag as TagSnapshot, selection.Number, selection.Generation));
+            if (found == null) return;
+            choosingTag = true;
+            try
+            {
+                tree.SelectedNode = found;
+                found.EnsureVisible();
+            }
+            finally { choosingTag = false; }
+            await UpdateSelection();
+            if (selection.Page.HasValue && page != selection.Page.Value - 1)
+                await Navigate(selection.Page.Value - 1, zoom);
+        }
+
         private async Task ComparePageReadingOrders()
         {
             if (busy || !CanInspect) return;
@@ -2396,6 +2473,58 @@ namespace Pagivault.Windows
                 return;
             }
             await ApplyEdit(new WorkerEdit { Kind = "heading-level", Number = tag.Number, Generation = tag.Generation, Step = level });
+        }
+
+        private async Task ReplaceTagRoles()
+        {
+            if (busy || !CanInspect) return;
+            var counts = Nodes(tree.Nodes).Select(node => ((TagSnapshot)node.Tag).Type)
+                .Where(role => PdfEdits.CompatibleRoleChoices(role).Length != 0)
+                .GroupBy(role => role, StringComparer.Ordinal).ToDictionary(group => group.Key, group => group.Count());
+            if (counts.Count == 0)
+            {
+                status.Text = "No compatible authored roles were found.";
+                return;
+            }
+            string from;
+            string to;
+            using (var dialog = new Form { Text = "Replace tag roles", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(416, 175), FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false, MinimizeBox = false, Font = Font, ShowInTaskbar = false })
+            {
+                var controls = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(10),
+                    FlowDirection = FlowDirection.TopDown, WrapContents = false };
+                var sourceRole = new ComboBox { Width = 376, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Authored role" };
+                var targetRole = new ComboBox { Width = 376, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Replacement role" };
+                var matches = new Label { AutoSize = true };
+                var buttons = new FlowLayoutPanel { AutoSize = true };
+                var apply = new Button { Text = "Replace all", AutoSize = true, Enabled = false, DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+                sourceRole.SelectedIndexChanged += delegate
+                {
+                    string role = (string)sourceRole.SelectedItem;
+                    targetRole.Items.Clear();
+                    targetRole.Items.AddRange(PdfEdits.CompatibleRoleChoices(role));
+                    matches.Text = counts[role] + " matching tags" + (counts[role] > 100 ? " (100 per operation supported)" : "");
+                    targetRole.SelectedIndex = 0;
+                    apply.Enabled = counts[role] <= 100;
+                };
+                sourceRole.Items.AddRange(counts.Keys.OrderBy(role => role, StringComparer.Ordinal).ToArray());
+                sourceRole.SelectedIndex = 0;
+                buttons.Controls.AddRange(new Control[] { apply, cancel });
+                controls.Controls.AddRange(new Control[] { new Label { Text = "Authored role", AutoSize = true }, sourceRole,
+                    new Label { Text = "Replacement role", AutoSize = true }, targetRole, matches, buttons });
+                dialog.Controls.Add(controls);
+                dialog.ActiveControl = sourceRole;
+                dialog.AcceptButton = apply;
+                dialog.CancelButton = cancel;
+                ColorControl(dialog);
+                StyleDialog(dialog);
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                from = (string)sourceRole.SelectedItem;
+                to = (string)targetRole.SelectedItem;
+            }
+            await ApplyEdit(new WorkerEdit { Kind = "replace-tag-roles", FromRole = from, Value = to });
         }
 
         private async Task EditTagRole()
@@ -3151,16 +3280,18 @@ namespace Pagivault.Windows
             return ApplyEdit(edit);
         }
 
-        private async Task ReparentStructureLeaf()
+        private async Task ReparentStructureTag()
         {
             if (busy || !CanInspect) return;
             var tag = selected;
-            if (tag == null || tag.Page < 0 || tag.Mcid < 0 || tag.Children.Length != 0)
+            if (tag == null || (tag.Children.Length == 0
+                ? tag.Page < 0 || tag.Mcid < 0
+                : tag.Type != tag.Role || !new[] { "Part", "Art", "Sect", "Div" }.Contains(tag.Role)))
             {
-                status.Text = "Select a leaf tag with a resolved page MCID.";
+                status.Text = "Select a page tag or a standard section branch.";
                 return;
             }
-            string input = Prompt("Destination Sect or Div (object and optional generation)", null, 18);
+            string input = Prompt("Destination section (object and optional generation)", null, 18);
             if (input == null) return;
             var pieces = input.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
             int number, generation = 0;
@@ -3172,6 +3303,41 @@ namespace Pagivault.Windows
             }
             await ApplyEdit(new WorkerEdit { Kind = "reparent-leaf", Number = tag.Number, Generation = tag.Generation,
                 TargetNumber = number, TargetGeneration = generation });
+        }
+
+        private Task SplitSectionBeforeSelection()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var node = tree.SelectedNode;
+            var child = node == null ? null : node.Tag as TagSnapshot;
+            var parent = node == null || node.Parent == null ? null : node.Parent.Tag as TagSnapshot;
+            if (child == null || parent == null || node.PrevNode == null || !IsSectionOperationRole(parent))
+            {
+                status.Text = "Select a child after the first tag in a standard section.";
+                return Task.FromResult(0);
+            }
+            return ApplyEdit(new WorkerEdit { Kind = "split-section", Number = parent.Number, Generation = parent.Generation,
+                TargetNumber = child.Number, TargetGeneration = child.Generation });
+        }
+
+        private Task MergeSectionWithNext()
+        {
+            if (busy || !CanInspect) return Task.FromResult(0);
+            var node = tree.SelectedNode;
+            var first = node == null ? null : node.Tag as TagSnapshot;
+            var second = node == null || node.NextNode == null ? null : node.NextNode.Tag as TagSnapshot;
+            if (!IsSectionOperationRole(first) || !IsSectionOperationRole(second) || first.Role != second.Role)
+            {
+                status.Text = "Select a standard section followed by a section of the same type.";
+                return Task.FromResult(0);
+            }
+            return ApplyEdit(new WorkerEdit { Kind = "merge-sections", Number = first.Number, Generation = first.Generation,
+                TargetNumber = second.Number, TargetGeneration = second.Generation });
+        }
+
+        private static bool IsSectionOperationRole(TagSnapshot tag)
+        {
+            return tag != null && tag.Type == tag.Role && new[] { "Part", "Art", "Sect", "Div" }.Contains(tag.Role);
         }
 
         private Task WrapStructureLeaf()
@@ -4039,6 +4205,27 @@ namespace Pagivault.Windows
                 if (activeTab != first) await ActivateTab(first);
                 Console.WriteLine("Desktop tag inspection passed " + inspection);
             }
+            var bulkRoles = Path.Combine(folder, "replace-tag-roles-source.pdf");
+            if (File.Exists(bulkRoles))
+            {
+                await LoadDocument(bulkRoles);
+                var matching = Nodes(tree.Nodes).Count(node => ((TagSnapshot)node.Tag).Type == "P");
+                await UseSmokeDialog("Replace tag roles", dialog =>
+                {
+                    var pickers = dialog.Controls.OfType<FlowLayoutPanel>().Single().Controls.OfType<ComboBox>().ToArray();
+                    pickers[0].SelectedItem = "P";
+                    pickers[1].SelectedItem = "H2";
+                    ((Button)dialog.AcceptButton).PerformClick();
+                }, ReplaceTagRoles);
+                if (document.Count != 1 || Nodes(tree.Nodes).Count(node => ((TagSnapshot)node.Tag).Type == "H2") != matching)
+                    throw new InvalidDataException("Desktop replacement did not change every matching authored role.");
+                await ChangeHistory(false);
+                if (Nodes(tree.Nodes).Count(node => ((TagSnapshot)node.Tag).Type == "P") != matching)
+                    throw new InvalidDataException("Desktop bulk role Undo did not restore every match.");
+                await CloseTab();
+                if (activeTab != first) await ActivateTab(first);
+                Console.WriteLine("Desktop bulk tag role replacement passed selection and Undo.");
+            }
             var associatedFiles = Path.Combine(folder, "tag-associated-files.pdf");
             if (File.Exists(associatedFiles))
             {
@@ -4054,6 +4241,64 @@ namespace Pagivault.Windows
                 await CloseTab();
                 if (activeTab != first) await ActivateTab(first);
                 Console.WriteLine("Desktop tag associated files passed read-only Unicode, relationship and media type inspection.");
+            }
+            var orderSource = Path.Combine(folder, "document-reading-order.pdf");
+            if (File.Exists(orderSource))
+            {
+                await LoadDocument(orderSource);
+                await UseSmokeDialog("Document reading order", dialog =>
+                {
+                    var list = dialog.Controls.OfType<ListView>().Single();
+                    if (list.Items.Count != 5 || list.Items[0].SubItems[1].Text != "2" ||
+                        list.Items[1].SubItems[5].Text != "Backward" || list.Items[2].SubItems[1].Text != "Unresolved")
+                        throw new InvalidDataException("Document order omitted a known transition or an unlocated row.");
+                    list.Items[0].Selected = true;
+                    ((Button)dialog.AcceptButton).PerformClick();
+                }, ReviewDocumentReadingOrder);
+                if (selected == null || selected.Number != 11 || page != 1)
+                    throw new InvalidDataException("Document order did not navigate to the selected content's declared page.");
+                await CloseTab();
+                if (activeTab != first) await ActivateTab(first);
+                Console.WriteLine("Desktop document reading order passed logical sequence and cross-page evidence navigation.");
+            }
+            var branchMove = Path.Combine(folder, "tag-branch-source.pdf");
+            if (File.Exists(branchMove))
+            {
+                await LoadDocument(branchMove);
+                choosingTag = true;
+                try { tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 11); }
+                finally { choosingTag = false; }
+                await UpdateSelection();
+                await AnswerSmokePrompt("Destination section (object and optional generation)", "14", ReparentStructureTag);
+                var moved = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 11);
+                if (((TagSnapshot)moved.Parent.Tag).Number != 14 || ((TagSnapshot)moved.Tag).Page != 0 || document.Count != 1)
+                    throw new InvalidDataException("Desktop branch reparenting changed the page or missed its destination.");
+                await ChangeHistory(false);
+                moved = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 11);
+                if (((TagSnapshot)moved.Parent.Tag).Number != 10 || document.Count != 0)
+                    throw new InvalidDataException("Desktop Undo did not restore the branch.");
+                choosingTag = true;
+                try { tree.SelectedNode = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 13); }
+                finally { choosingTag = false; }
+                await UpdateSelection();
+                await SplitSectionBeforeSelection();
+                var retained = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 11);
+                if (retained.Nodes.Count != 1 || retained.NextNode == null || document.Count != 1)
+                    throw new InvalidDataException("Desktop split did not create a following section.");
+                choosingTag = true;
+                try { tree.SelectedNode = retained; }
+                finally { choosingTag = false; }
+                await UpdateSelection();
+                await MergeSectionWithNext();
+                retained = Nodes(tree.Nodes).Single(node => ((TagSnapshot)node.Tag).Number == 11);
+                if (retained.Nodes.Count != 2 || retained.NextNode != null || document.Count != 2)
+                    throw new InvalidDataException("Desktop merge did not restore the logical section order.");
+                await ChangeHistory(false);
+                await ChangeHistory(false);
+                await CloseTab();
+                if (activeTab != first) await ActivateTab(first);
+                Console.WriteLine("Desktop section branch moves passed prompt, page preservation and Undo.");
+                Console.WriteLine("Desktop section splitting and merging passed selection and Undo.");
             }
             var emptyContainer = Path.Combine(folder, "tag-reparent-source.pdf");
             if (File.Exists(emptyContainer))
@@ -4314,7 +4559,7 @@ namespace Pagivault.Windows
                 if (selected.Mcid >= 0) throw new InvalidDataException("Undo did not restore the missing ParentTree owner.");
                 await ChangeHistory(true);
                 if (selected.Mcid != 1) throw new InvalidDataException("Redo did not restore the caption owner.");
-                await AnswerSmokePrompt("Destination Sect or Div (object and optional generation)", "24", ReparentStructureLeaf);
+                await AnswerSmokePrompt("Destination section (object and optional generation)", "24", ReparentStructureTag);
                 if (((TagSnapshot)tree.SelectedNode.Parent.Tag).Number != 24 || selected.Mcid != 1)
                     throw new InvalidDataException("Desktop reparenting did not preserve the caption association.");
                 await ChangeHistory(false);

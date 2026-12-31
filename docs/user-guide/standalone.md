@@ -136,6 +136,24 @@ The CLI commands are `tag-attributes <file.pdf> <tag-number> [generation]` and `
 
 Select a tag in the Structure pane, then choose **Tools → Inspect tag associated files**. The Inspector lists the file specification, authored relationship, file name, and available embedded stream metadata. External file references appear as text. Pagivault reads the PDF metadata without opening referenced files or extracting embedded data. For a JSON report, run `tag-associated-files <file.pdf> <tag-number> [generation]`. Exit code 1 means the report contains unreadable or truncated evidence.
 
+### Review reading order across pages
+
+Choose **View → Review document reading order** to follow the authored sequence of tagged content throughout the PDF. The table shows each entry's declared content page, tag, and marked-content identifier when present. It flags backward page changes and keeps unlocated items in sequence. Select a row and choose **Go to entry** to inspect its tag and page. The CLI command `document-reading-order <file.pdf>` returns JSON and signals when the report reaches its 2,400-entry limit.
+
+### Move a section branch
+
+Select a standard section branch in the Structure pane and choose **Edit → Move tag to a container**. Enter the destination section's object number and optional generation. Pagivault appends the branch after the destination's existing children, preserves its internal order and page associations, and keeps the move in Undo history. A move must preserve inherited language and attributes. The same `reparent-tag` CLI command accepts either a supported leaf or a section branch.
+
+### Split or merge section tags
+
+Choose **Edit → Split section before selected tag** to put the selected child and following children into a new section. The original section keeps its earlier children. To combine adjacent sections of the same type, select the first and choose **Edit → Merge section with next**. Pagivault checks page associations and metadata before applying each edit. Both commands preserve the order and ownership of the existing content and support Undo.
+
+The CLI commands are `split-tag-section <file.pdf> <new.pdf> <section[:generation]> <first-moved-child[:generation]>` and `merge-tag-sections <file.pdf> <new.pdf> <section[:generation]> <following-section[:generation]>`.
+
+### Replace a standard tag role throughout a document
+
+Choose **Edit → Replace tag roles** and select the authored role and its replacement. The dialog shows the number of matches. Pagivault checks every match before applying one undoable edit and supports up to 100 matches per operation. Select compatible paragraph, heading, or section roles. Save a verified copy after reviewing the draft. The CLI command is `replace-tag-roles <file.pdf> <new.pdf> <authored-role> <new-role>`.
+
 ### Change a standard tag role
 
 Select a tag in the Structure pane and choose **Edit → Change tag role**. This works between compatible text roles (`P`, `H`, and `H1`–`H6`) or compatible section roles (`Part`, `Art`, `Sect`, and `Div`). For example, change a paragraph that introduces a section to an `H2` without changing its visible text. A tag with custom mappings, namespaces, explicit attributes, class assignments, or unsupported structure may require separate remediation.

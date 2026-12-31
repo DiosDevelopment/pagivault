@@ -610,6 +610,48 @@ if ($reparented.status -ne 'verified' -or $reparentLeaf.syntax -notmatch '/P\s+2
     (Get-FileHash -LiteralPath $reparentSource).Hash -ne $reparentHash) {
     throw 'Reparenting changed marked content, the original or visible page rasters.'
 }
+$documentOrderSource = Join-Path $output 'document-reading-order.pdf'
+$documentOrderHash = (Get-FileHash -LiteralPath $documentOrderSource).Hash
+$documentOrder = Invoke-JsonCommand 0 @('document-reading-order', $documentOrderSource)
+if ($documentOrder.SchemaVersion -ne 1 -or $documentOrder.PageCount -ne 2 -or $documentOrder.BackwardTransitions -ne 1 -or
+    $documentOrder.Entries.Count -ne 5 -or $documentOrder.Entries[0].Page -ne 2 -or
+    $documentOrder.Entries[1].Page -ne 1 -or $null -ne $documentOrder.Entries[2].Page -or
+    (Get-FileHash -LiteralPath $documentOrderSource).Hash -ne $documentOrderHash) {
+    throw 'Across-page reading order missed a page transition or changed its source.'
+}
+$branchSource = Join-Path $output 'tag-branch-source.pdf'
+$branchCopy = Join-Path $output 'tag-branch-cli.pdf'
+$branchHash = (Get-FileHash -LiteralPath $branchSource).Hash
+$branchResult = Invoke-JsonCommand 0 @('reparent-tag', $branchSource, $branchCopy, '11', '14')
+$branchObject = Invoke-JsonCommand 0 @('object', $branchCopy, '11')
+$branchDiff = Invoke-JsonCommand 1 @('diff', $branchSource, $branchCopy, '--visual')
+if ($branchResult.status -ne 'verified' -or $branchObject.syntax -notmatch '/P\s+14\s+0\s+R' -or
+    $branchObject.syntax -notmatch '/Pg\s+3\s+0\s+R' -or !$branchDiff.visualEvaluated -or
+    $branchDiff.changedPageRasters.Count -ne 0 -or (Get-FileHash -LiteralPath $branchSource).Hash -ne $branchHash) {
+    throw 'Reparenting a section changed rendered pages or lost the inherited page association.'
+}
+$sectionSplit = Join-Path $output 'tag-section-cli-split.pdf'
+$sectionMerge = Join-Path $output 'tag-section-cli-merge.pdf'
+$sectionSplitResult = Invoke-JsonCommand 0 @('split-tag-section', $branchSource, $sectionSplit, '11', '13')
+$sectionParent = Invoke-JsonCommand 0 @('object', $sectionSplit, '10')
+if ($sectionSplitResult.status -ne 'verified' -or $sectionParent.syntax -notmatch '/K\s*\[11\s+0\s+R\s+(\d+)\s+0\s+R\]') {
+    throw 'Section splitting did not create a new sibling in the expected position.'
+}
+$rightSection = $Matches[1]
+$sectionMergedResult = Invoke-JsonCommand 0 @('merge-tag-sections', $sectionSplit, $sectionMerge, '11', $rightSection)
+$sectionMergeVisual = Invoke-JsonCommand 1 @('diff', $sectionSplit, $sectionMerge, '--visual')
+if ($sectionMergedResult.status -ne 'verified' -or !$sectionMergeVisual.visualEvaluated -or
+    $sectionMergeVisual.changedPageRasters.Count -ne 0) {
+    throw 'Section merging failed to preserve page appearance.'
+}
+$sectionRefusal = Join-Path $output 'tag-section-refused.pdf'
+$ErrorActionPreference = 'Continue'
+try {
+    & $exe split-tag-section (Join-Path $output 'tag-section-identified.pdf') $sectionRefusal 11 13 2>$null
+    if ($LASTEXITCODE -ne 2 -or (Test-Path -LiteralPath $sectionRefusal)) { throw 'Section splitting copied a unique tag ID.' }
+    & $exe merge-tag-sections (Join-Path $output 'tag-section-external-ref.pdf') $sectionRefusal 11 $rightSection 2>$null
+    if ($LASTEXITCODE -ne 2 -or (Test-Path -LiteralPath $sectionRefusal)) { throw 'Section merging discarded an external reference.' }
+} finally { $ErrorActionPreference = 'Stop' }
 $wrappedCopy = Join-Path $output 'tag-wrapped.pdf'
 $wrapped = Invoke-JsonCommand 0 @('wrap-tag', $reparentCopy, $wrappedCopy, '9', 'Div')
 $wrappedStructure = Invoke-JsonCommand 0 @('structure', $wrappedCopy)
@@ -648,6 +690,22 @@ foreach ($name in @('tag-reparent-source', 'tag-empty-no-kids')) {
         throw 'Empty tag removal changed sibling order, original bytes, page appearance or marked-content ownership.'
     }
 }
+$bulkRoleSource = Join-Path $output 'replace-tag-roles-source.pdf'
+$bulkRoleSave = Join-Path $output 'replace-tag-roles-cli.pdf'
+$bulkRoleRejected = Join-Path $output 'replace-tag-roles-refused.pdf'
+$bulkRoleHash = (Get-FileHash -LiteralPath $bulkRoleSource).Hash
+$bulkRoleResult = Invoke-JsonCommand 0 @('replace-tag-roles', $bulkRoleSource, $bulkRoleSave, 'P', 'H2')
+$bulkRoleDiff = Invoke-JsonCommand 1 @('diff', $bulkRoleSource, $bulkRoleSave, '--visual')
+if ($bulkRoleResult.status -ne 'verified' -or !$bulkRoleDiff.visualEvaluated -or
+    $bulkRoleDiff.changedPageRasters.Count -ne 0 -or $bulkRoleDiff.structuralChanges.Count -lt 2 -or
+    (Get-FileHash -LiteralPath $bulkRoleSource).Hash -ne $bulkRoleHash) {
+    throw 'Bulk role replacement changed the original or rendering, or missed a matching tag.'
+}
+$ErrorActionPreference = 'Continue'
+try {
+    & $exe replace-tag-roles (Join-Path $output 'replace-tag-roles-attributed.pdf') $bulkRoleRejected P H2 2>$null
+    if ($LASTEXITCODE -ne 2 -or (Test-Path -LiteralPath $bulkRoleRejected)) { throw 'Bulk role replacement partially published a refused edit.' }
+} finally { $ErrorActionPreference = 'Stop' }
 $attributeSource = Join-Path $output 'tag-attributes.pdf'
 $attributeHash = (Get-FileHash -LiteralPath $attributeSource).Hash
 $attributes = Invoke-JsonCommand 0 @('tag-attributes', $attributeSource, '7')

@@ -19,10 +19,10 @@
 
 | Architecture | Per-user installer | Portable ZIP |
 | --- | --- | --- |
-| x64 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.5.0/Pagivault-1.5.0-Windows-x64.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.5.0/Pagivault-Windows-x64.zip) |
-| x86 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.5.0/Pagivault-1.5.0-Windows-x86.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.5.0/Pagivault-Windows-x86.zip) |
+| x64 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.6.0/Pagivault-1.6.0-Windows-x64.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.6.0/Pagivault-Windows-x64.zip) |
+| x86 | [Download MSI](https://github.com/DiosDevelopment/pagivault/releases/download/v1.6.0/Pagivault-1.6.0-Windows-x86.msi) | [Download ZIP](https://github.com/DiosDevelopment/pagivault/releases/download/v1.6.0/Pagivault-Windows-x86.zip) |
 
-Both formats include the desktop app and CLI. Use the MSI to install per user, or unzip the portable build and run `Pagivault.exe`. The [release page](https://github.com/DiosDevelopment/pagivault/releases/tag/v1.5.0) provides SHA-256 checksums. The binaries are unsigned.
+Both formats include the desktop app and CLI. Use the MSI to install per user, or unzip the portable build and run `Pagivault.exe`. The [release page](https://github.com/DiosDevelopment/pagivault/releases/tag/v1.6.0) provides SHA-256 checksums. The binaries are unsigned.
 
 Use x64 on Windows 11 x64. The x86 build targets 32-bit Windows 10 22H2 and was verified as a 32-bit process on Windows 11 x64. Native 32-bit Windows 10 remains unverified. English OCR uses the Windows language component. [Installation and verification instructions](docs/user-guide/standalone.md)
 

@@ -42,6 +42,9 @@ namespace Pagivault.Windows
             await TestAutoTagGeometry(output);
             await TestTaggedPageOrder(output);
             await TestStandardTagRoles(output);
+            await TestBranchMoves(output);
+            await TestSectionSplitMerge(output);
+            await TestDocumentReadingOrder(output);
             await TestSpeechPreview(output);
             await TestPublicationTools(output);
             await TestViewingFallback(output);
@@ -843,6 +846,211 @@ namespace Pagivault.Windows
             catch (InvalidDataException) { refused = true; }
             Require(refused, "A role change accepted a tag with potentially role-specific class attributes.");
             Console.WriteLine("Standard tag roles passed draft history, verified reopening, attributes and scoped ownership.");
+            await TestBulkRoleReplacement(output, source, heading, paragraph);
+        }
+
+        private static async Task TestBulkRoleReplacement(string output, ClassicPdf source, PdfTag heading, PdfTag paragraph)
+        {
+            var bytes = source.Incremental(new Dictionary<int, string> {
+                { heading.Reference.Number, source.Replace(heading.Dictionary, "S", "/P") }
+            });
+            var path = Path.Combine(output, "replace-tag-roles-source.pdf");
+            File.WriteAllBytes(path, bytes);
+            var original = new ClassicPdf(bytes);
+            var matching = PdfEdits.Flatten(original.Tags).Where(tag => tag.Role == "P").Select(tag => tag.Reference.Number).ToArray();
+            Require(matching.Length >= 2, "Bulk role fixture must contain multiple matches.");
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(bytes, token);
+            var change = new WorkerEdit { Kind = "replace-tag-roles", FromRole = "P", Value = "H2" };
+            await document.Apply(change, token);
+            Require(document.Count == 1 && (await document.ReadSemantics(token)).Html.Contains("<h2>"),
+                "Bulk replacement did not apply as one draft edit.");
+            await document.ChangeHistory(false, token);
+            Require(document.Count == 0 && !(await document.ReadSemantics(token)).Html.Contains("<h2>"), "Undo did not revert every match.");
+            await document.ChangeHistory(true, token);
+            var target = Path.Combine(output, "replace-tag-roles-verified.pdf");
+            await document.Save(target, token);
+            var reopened = new ClassicPdf(ClassicPdf.ReadFile(target));
+            Require(PdfEdits.Flatten(reopened.Tags).Where(tag => tag.Role == "H2").Select(tag => tag.Reference.Number).SequenceEqual(matching) &&
+                reopened.InspectParentTree(0).Associations.All(slot => slot.Status == "matched") &&
+                File.ReadAllBytes(path).SequenceEqual(bytes), "Bulk replacement lost tag order, scope, or original bytes.");
+
+            var originalParagraph = original.Resolve(paragraph.Reference);
+            var attributed = new ClassicPdf(original.Incremental(new Dictionary<int, string> {
+                { paragraph.Reference.Number, original.Replace(originalParagraph, "C", "/KeepMyClass") }
+            }));
+            File.WriteAllBytes(Path.Combine(output, "replace-tag-roles-attributed.pdf"), attributed.Source);
+            var journal = new PdfEdits(attributed);
+            bool refused = false;
+            try { journal.ReplaceTagRoles("P", "H2"); }
+            catch (InvalidDataException) { refused = true; }
+            Require(refused && !journal.HasChanges, "Bulk replacement partially applied when a later match was refused.");
+            Console.WriteLine("Bulk tag role replacement passed atomic validation, Undo, Redo, and verified reopening.");
+        }
+
+        private static async Task TestBranchMoves(string output)
+        {
+            const string one = "/P <</MCID 0>> BDC BT /F1 13 Tf 28 140 Td (Inherited page association) Tj ET EMC\n" +
+                "/P <</MCID 1>> BDC BT /F1 13 Tf 28 100 Td (Nested paragraph) Tj ET EMC\n";
+            const string two = "/P <</MCID 0>> BDC BT /F1 13 Tf 28 140 Td (Destination page) Tj ET EMC\n";
+            var bytes = Feasibility.BuildClassic(new[] {
+                "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 8 0 R /Lang (en) /MarkInfo << /Marked true >> >>",
+                "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 270 160] /Contents 4 0 R /StructParents 1 /Resources << /Font << /F1 7 0 R >> >> >>",
+                MarkedStream(one, ""),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 270 160] /Contents 6 0 R /StructParents 2 /Resources << /Font << /F1 7 0 R >> >> >>",
+                MarkedStream(two, ""),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                "<< /Type /StructTreeRoot /K 9 0 R /ParentTree 17 0 R /ParentTreeNextKey 3 >>",
+                "<< /Type /StructElem /S /Document /P 8 0 R /K [10 0 R 14 0 R] >>",
+                "<< /Type /StructElem /S /Sect /P 9 0 R /Pg 3 0 R /K 19 0 R >>",
+                "<< /Type /StructElem /S /Sect /P 10 0 R /K [12 0 R 13 0 R] >>",
+                "<< /Type /StructElem /S /P /P 11 0 R /K 0 >>",
+                "<< /Type /StructElem /S /Div /P 11 0 R /K [16 0 R] >>",
+                "<< /Type /StructElem /S /Sect /P 9 0 R /Pg 5 0 R /K 18 0 R >>",
+                "<< /Type /StructElem /S /P /P 14 0 R /K 0 >>",
+                "<< /Type /StructElem /S /P /P 13 0 R /Pg 3 0 R /K 1 >>",
+                "<< /Nums [1 [12 0 R 16 0 R] 2 [15 0 R]] >>",
+                "[15 0 R]", "[11 0 R]"
+            }, infoObject: null);
+            var path = Path.Combine(output, "tag-branch-source.pdf");
+            File.WriteAllBytes(path, bytes);
+            var source = new ClassicPdf(bytes);
+            var owner = ClassicPdf.Reference(14, 0);
+            var branch = ClassicPdf.Reference(11, 0);
+            var target = Path.Combine(output, "tag-branch-verified.pdf");
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(bytes, token);
+            var edit = new WorkerEdit { Kind = "reparent-leaf", Number = 11, TargetNumber = 14 };
+            await document.Apply(edit, token);
+            Require(document.Count == 1 && document.Snapshot.Tags[0].Children[1].Children.Last().Number == 11,
+                "The moved branch did not follow the existing destination children.");
+            await document.ChangeHistory(false, token);
+            Require(document.Count == 0 && document.Snapshot.Tags[0].Children[0].Children.Single().Number == 11,
+                "Undo did not restore the original branch parent.");
+            await document.ChangeHistory(true, token);
+            await document.Apply(new WorkerEdit { Kind = "set-tag-role", Number = 11, Value = "Div" }, token);
+            await document.Save(target, token);
+            var saved = ClassicPdf.ReadFile(target);
+            var reopened = new ClassicPdf(saved);
+            var moved = PdfEdits.Flatten(reopened.Tags).Single(tag => ClassicPdf.Same(tag.Reference, branch));
+            var originalBranch = PdfEdits.Flatten(source.Tags).Single(tag => ClassicPdf.Same(tag.Reference, branch));
+            Require(moved.Role == "Div" && ClassicPdf.Same(moved.Dictionary.Get("P"), owner) &&
+                ClassicPdf.Same(moved.Dictionary.Get("Pg"), source.Pages[0]) &&
+                PdfEdits.Flatten(new[] { moved }).Select(tag => tag.Reference.Number)
+                    .SequenceEqual(PdfEdits.Flatten(new[] { originalBranch }).Select(tag => tag.Reference.Number)) &&
+                reopened.InspectParentTree(0).Associations.All(slot => slot.Status == "matched") &&
+                reopened.InspectParentTree(1).Associations.All(slot => slot.Status == "matched") &&
+                saved.Take(bytes.Length).SequenceEqual(bytes) && File.ReadAllBytes(path).SequenceEqual(bytes),
+                "A branch move changed its authored order, marked-content owners, or source bytes.");
+
+            var originalParent = source.Resolve(owner);
+            var conflicting = source.Incremental(new Dictionary<int, string> {
+                { owner.Number, source.Replace(originalParent, "Lang", "(de)") }
+            });
+            File.WriteAllBytes(Path.Combine(output, "tag-branch-language-conflict.pdf"), conflicting);
+            var refused = await SandboxDocument.Open(conflicting, token);
+            bool rejected = false;
+            try { await refused.Apply(edit, token); }
+            catch (InvalidDataException) { rejected = true; }
+            Require(rejected && refused.Count == 0, "A branch move changed inherited language or left a partial edit.");
+
+            var cycle = new PdfEdits(source);
+            rejected = false;
+            try { cycle.ReparentTag(originalBranch, ClassicPdf.Reference(13, 0)); }
+            catch (InvalidDataException) { rejected = true; }
+            Require(rejected && !cycle.HasChanges, "A branch accepted a descendant as its parent.");
+            Console.WriteLine("Tag branch moves passed inherited page preservation, order, ownership, undo and cycle refusal.");
+        }
+
+        private static async Task TestSectionSplitMerge(string output)
+        {
+            var bytes = ClassicPdf.ReadFile(Path.Combine(output, "tag-branch-source.pdf"));
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(bytes, token);
+            await document.Apply(new WorkerEdit { Kind = "split-section", Number = 11, TargetNumber = 13 }, token);
+            var sections = document.Snapshot.Tags[0].Children[0].Children;
+            Require(sections.Length == 2 && sections[0].Children.Single().Number == 12 &&
+                sections[1].Children.Single().Number == 13 && sections[1].Role == sections[0].Role,
+                "The split did not place the trailing children into a new sibling.");
+            int created = sections[1].Number;
+            var splitPath = Path.Combine(output, "tag-section-split-verified.pdf");
+            await document.Save(splitPath, token);
+            var split = new ClassicPdf(ClassicPdf.ReadFile(splitPath));
+            Require(split.InspectParentTree(0).Associations.All(slot => slot.Status == "matched") &&
+                split.InspectParentTree(1).Associations.All(slot => slot.Status == "matched"),
+                "The saved split lost effective ownership.");
+
+            await document.Apply(new WorkerEdit { Kind = "merge-sections", Number = 11, TargetNumber = created }, token);
+            Require(document.Snapshot.Tags[0].Children[0].Children.Single().Children.Select(tag => tag.Number)
+                .SequenceEqual(new[] { 12, 13 }), "Merging sections changed the order of their children.");
+            await document.ChangeHistory(false, token);
+            Require(document.Snapshot.Tags[0].Children[0].Children.Length == 2, "Undo did not restore both sections.");
+            await document.ChangeHistory(true, token);
+            string mergePath = Path.Combine(output, "tag-section-merge-verified.pdf");
+            await document.Save(mergePath, token);
+            var merged = new ClassicPdf(ClassicPdf.ReadFile(mergePath));
+            Require(merged.InspectParentTree(0).Associations.All(slot => slot.Status == "matched") &&
+                merged.InspectParentTree(1).Associations.All(slot => slot.Status == "matched") &&
+                !PdfEdits.Flatten(merged.Tags).Any(tag => tag.Reference.Number == created),
+                "The merge lost marked-content ownership or retained a second section in the logical tree.");
+
+            var external = split.Incremental(new Dictionary<int, string> {
+                { split.NextObjectNumber(), "<< /SE " + DocumentAnalysis.ObjectLabel(ClassicPdf.Reference(created, 0)) + " >>" }
+            });
+            File.WriteAllBytes(Path.Combine(output, "tag-section-external-ref.pdf"), external);
+            var refused = new PdfEdits(new ClassicPdf(external));
+            bool rejected = false;
+            try { refused.MergeSections(ClassicPdf.Reference(11, 0), ClassicPdf.Reference(created, 0)); }
+            catch (InvalidDataException) { rejected = true; }
+            Require(rejected && !refused.HasChanges, "Merging a section discarded an outside reference.");
+
+            var original = new ClassicPdf(bytes);
+            var section = original.Resolve(ClassicPdf.Reference(11, 0));
+            var amended = original.Incremental(new Dictionary<int, string> { { 11, original.Replace(section, "ID", "(section-id)") } });
+            File.WriteAllBytes(Path.Combine(output, "tag-section-identified.pdf"), amended);
+            refused = new PdfEdits(new ClassicPdf(amended));
+            rejected = false;
+            try { refused.SplitSection(ClassicPdf.Reference(11, 0), ClassicPdf.Reference(13, 0)); }
+            catch (InvalidDataException) { rejected = true; }
+            Require(rejected && !refused.HasChanges, "Splitting copied a unique section ID.");
+            Console.WriteLine("Section splits and merges passed draft history, ownership, child order and outside-reference refusal.");
+        }
+
+        private static async Task TestDocumentReadingOrder(string output)
+        {
+            var original = new ClassicPdf(ClassicPdf.ReadFile(Path.Combine(output, "tag-branch-source.pdf")));
+            var moved = ClassicPdf.ReadFile(Path.Combine(output, "tag-branch-verified.pdf"));
+            var token = CancellationToken.None;
+            var document = await SandboxDocument.Open(moved, token);
+            var report = WorkerWire.Deserialize<DocumentReadingOrder>(await document.Text("document-reading-order", token));
+            Require(report.SchemaVersion == 1 && report.PageCount == 2 &&
+                report.Entries.Select(row => row.Page).SequenceEqual(new int?[] { null, 2, 1, 1 }) &&
+                report.Entries[0].Kind == "Tag only" && report.BackwardTransitions == 1 &&
+                report.Entries[2].Backward && report.Entries[2].Number == 12,
+                "Document order did not preserve a backward page transition after the branch move.");
+
+            var interleaved = original.Incremental(new Dictionary<int, string> {
+                { 11, original.Replace(original.Resolve(ClassicPdf.Reference(11, 0)), "K",
+                    "[<< /Type /MCR /Pg 5 0 R /MCID 0 >> 12 0 R null 13 0 R]") },
+                { 14, original.Replace(original.Resolve(ClassicPdf.Reference(14, 0)), "K", "[]") },
+                { 17, "<< /Nums [1 [12 0 R 16 0 R] 2 [11 0 R]] >>" }
+            });
+            File.WriteAllBytes(Path.Combine(output, "document-reading-order.pdf"), interleaved);
+            report = DocumentOrderReader.Read(new ClassicPdf(interleaved));
+            Require(report.Entries.Select(row => row.Number).SequenceEqual(new[] { 11, 12, 11, 16, 14 }) &&
+                report.Entries.Select(row => row.Page).SequenceEqual(new int?[] { 2, 1, null, 1, null }) &&
+                report.Entries[0].Mcid == 0 && report.Entries[2].Kind == "Unresolved item" && report.Entries[4].Kind == "Tag only",
+                "The document inventory lost authored interleaving, an explicit page override, or unresolved entries.");
+
+            var large = original.Incremental(new Dictionary<int, string> {
+                { 12, original.Replace(original.Resolve(ClassicPdf.Reference(12, 0)), "K",
+                    "[" + string.Join(" ", Enumerable.Repeat("0", 2401)) + "]") }
+            });
+            report = DocumentOrderReader.Read(new ClassicPdf(large));
+            Require(report.Truncated && report.Entries.Length == 2400 && report.Entries.Last().Position == 2400,
+                "Document order exceeded its bounded report size.");
+            Console.WriteLine("Document reading order passed page transitions, interleaved content, unresolved items and report bounds.");
         }
 
         private static async Task TestSpeechPreview(string output)

@@ -63,6 +63,7 @@ namespace Pagivault.Windows
         public int Number { get; set; }
         public int Generation { get; set; }
         public string Value { get; set; }
+        public string FromRole { get; set; }
         public int Step { get; set; }
         public int RowSpan { get; set; }
         public int ColSpan { get; set; }

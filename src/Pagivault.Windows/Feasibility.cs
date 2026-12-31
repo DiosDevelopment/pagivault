@@ -38,7 +38,7 @@ namespace Pagivault.Windows
             return BuildClassic(objects);
         }
 
-        internal static byte[] BuildClassic(string[] objects)
+        internal static byte[] BuildClassic(string[] objects, int? infoObject = 11)
         {
             var data = new StringBuilder("%PDF-1.7\n%\u00e2\u00e3\u00cf\u00d3\n");
             var offsets = new int[objects.Length];
@@ -51,8 +51,9 @@ namespace Pagivault.Windows
             data.AppendFormat(CultureInfo.InvariantCulture, "xref\n0 {0}\n0000000000 65535 f \n", objects.Length + 1);
             foreach (var offset in offsets)
                 data.AppendFormat(CultureInfo.InvariantCulture, "{0:D10} 00000 n \n", offset);
-            data.AppendFormat(CultureInfo.InvariantCulture, "trailer\n<< /Size {0} /Root 1 0 R /Info 11 0 R >>\nstartxref\n{1}\n%%EOF\n",
-                objects.Length + 1, xref);
+            string info = infoObject.HasValue ? " /Info " + infoObject.Value.ToString(CultureInfo.InvariantCulture) + " 0 R" : "";
+            data.AppendFormat(CultureInfo.InvariantCulture, "trailer\n<< /Size {0} /Root 1 0 R{2} >>\nstartxref\n{1}\n%%EOF\n",
+                objects.Length + 1, xref, info);
             return PdfSyntax.Bytes.GetBytes(data.ToString());
         }
 

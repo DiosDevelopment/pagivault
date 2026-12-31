@@ -1,6 +1,6 @@
 # Pagivault roadmap
 
-Pagivault 1.5.0 adds tag role editing, empty tag removal, and inspectors for associated files, attributes, and role mappings. The [changelog](CHANGELOG.md) records shipped features.
+Pagivault 1.6.0 adds bulk role replacement, section branch moves, section splitting and merging, and document-wide reading order. The [changelog](CHANGELOG.md) records shipped features.
 
 ## Release cadence
 

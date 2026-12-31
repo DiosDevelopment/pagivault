@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0
+
+- Replace a compatible authored tag role across the document in one undoable edit.
+- Move nested section branches while preserving their original page and marked-content associations.
+- Split a section before a child, retaining its earlier children and creating a following section.
+- Merge adjacent compatible sections and retain the order of their existing children.
+- Review the authored reading sequence across pages, track backward jumps, and navigate from a content entry to its page.
+
 ## 1.5.0
 
 - Change compatible paragraph, heading, and section tag roles and save a verified copy with the original marked content preserved.

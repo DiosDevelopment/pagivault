@@ -193,6 +193,33 @@ namespace Pagivault.Windows
 
         internal void ChangeTagRole(PdfTag tag, string proposed)
         {
+            ValidateTagRoleChange(tag, proposed);
+            SetRole(tag, proposed);
+        }
+
+        internal void ReplaceTagRoles(string current, string proposed)
+        {
+            if (!CompatibleRoleChoices(current).Contains(proposed))
+                throw new InvalidDataException("Choose two compatible standard tag roles.");
+            var draft = Preview();
+            var matches = Flatten(draft.Tags).Where(tag => ClassicPdf.Named(tag.Dictionary.Get("S"), current)).Take(101).ToArray();
+            if (matches.Length == 0) throw new InvalidDataException("No tags have the selected authored role.");
+            if (matches.Length > 100) throw new InvalidDataException("Bulk role replacement supports up to 100 matching tags.");
+            var original = Flatten(source.Tags).ToDictionary(tag => tag.Reference.Number);
+            var targets = new List<PdfTag>();
+            foreach (var match in matches)
+            {
+                PdfTag target;
+                if (!original.TryGetValue(match.Reference.Number, out target) || !ClassicPdf.Same(match.Reference, target.Reference))
+                    throw new InvalidDataException("Save and reopen the draft before replacing roles on newly created tags.");
+                ValidateTagRoleChange(target, proposed);
+                targets.Add(target);
+            }
+            foreach (var target in targets) SetRole(target, proposed);
+        }
+
+        private void ValidateTagRoleChange(PdfTag tag, string proposed)
+        {
             var dictionary = PendingDictionary(tag.Reference, tag.Dictionary);
             string current = dictionary.Get("S").Text;
             if (!CompatibleRoleChoices(current).Contains(proposed) || !source.CanUseStandardRole(tag, proposed))
@@ -221,7 +248,6 @@ namespace Pagivault.Windows
                 if (references.Any(reference => reference.Kind != "reference" || !known.Contains(DocumentAnalysis.ObjectLabel(reference))))
                     throw new InvalidDataException("A section role change requires structure children without direct marked content.");
             }
-            SetRole(tag, proposed);
         }
 
         private void SetRole(PdfTag tag, string proposed)
@@ -231,8 +257,9 @@ namespace Pagivault.Windows
             expectations[tag.Reference.Number + ":S"] = copy =>
             {
                 var saved = copy.Resolve(tag.Reference);
+                var expected = PendingDictionary(tag.Reference, tag.Dictionary);
                 if (!ClassicPdf.Named(saved.Get("S"), proposed) ||
-                    new[] { "K", "Pg" }.Any(key => RawValue(copy, saved, key) != RawValue(source, tag.Dictionary, key)))
+                    new[] { "K", "Pg" }.Any(key => RawValue(copy, saved, key) != RawValue(source, expected, key)))
                     throw new InvalidDataException("The structure role or its original content association did not survive reopening.");
             };
         }
@@ -846,7 +873,93 @@ namespace Pagivault.Windows
             return parent;
         }
 
-        internal void ReparentLeaf(PdfTag tag, PdfValue target)
+        internal void ReparentTag(PdfTag tag, PdfValue target)
+        {
+            var draft = Preview();
+            var tags = Flatten(draft.Tags).ToDictionary(item => item.Reference.Number);
+            var branch = FindCurrentTag(tags, tag.Reference);
+            if (branch == null) throw new InvalidDataException("Choose an active tag in the current draft.");
+            if (branch.Children.Count == 0)
+            {
+                ReparentLeaf(tag, target);
+                return;
+            }
+
+            var oldParent = FindCurrentTag(tags, branch.Dictionary.Get("P"));
+            var newParent = FindCurrentTag(tags, target);
+            if (!IsSectionGroup(draft, branch) || branch.Role == "Document" ||
+                !IsSectionGroup(draft, oldParent) || !IsSectionGroup(draft, newParent) || newParent.Role == "Document")
+                throw new InvalidDataException("Choose a standard section branch and a destination section container.");
+            if (ClassicPdf.Same(oldParent.Reference, target) || ClassicPdf.Same(branch.Reference, target) ||
+                Flatten(branch.Children).Any(child => ClassicPdf.Same(child.Reference, target)))
+                throw new InvalidDataException("Choose a different container outside the selected branch.");
+
+            var oldLineage = StructureLineage(tags, oldParent).ToArray();
+            var newLineage = StructureLineage(tags, newParent).ToArray();
+            if (!InheritedAttributes(draft, oldLineage).SequenceEqual(InheritedAttributes(draft, newLineage)) ||
+                (branch.Dictionary.Get("Lang") == null && EffectiveLanguage(draft, oldLineage) != EffectiveLanguage(draft, newLineage)))
+                throw new InvalidDataException("The proposed parent changes the branch's inherited language or attributes.");
+
+            var previous = StructureChildren(draft, oldParent);
+            var next = StructureChildren(draft, newParent);
+            if (branch.Dictionary.Get("Pg") == null && branch.Page != newParent.Page)
+            {
+                if (branch.Page < 0)
+                    throw new InvalidDataException("The proposed parent would give the branch a new inherited page.");
+                Patch(branch.Reference, branch.Dictionary, "Pg", DocumentAnalysis.ObjectLabel(draft.Pages[branch.Page]));
+            }
+            MoveToContainer(branch, oldParent, newParent, previous, next);
+        }
+
+        private static PdfTag FindCurrentTag(Dictionary<int, PdfTag> tags, PdfValue reference)
+        {
+            PdfTag tag;
+            return reference != null && reference.Kind == "reference" && tags.TryGetValue(reference.Number, out tag) &&
+                ClassicPdf.Same(tag.Reference, reference) ? tag : null;
+        }
+
+        private static bool IsSectionGroup(ClassicPdf draft, PdfTag tag)
+        {
+            return tag != null && (CanReorderChildren(tag.Role) || tag.Role == "Art") &&
+                ClassicPdf.Named(tag.Dictionary.Get("S"), tag.Role) && draft.CanUseStandardRole(tag, tag.Role);
+        }
+
+        private static IEnumerable<PdfTag> StructureLineage(Dictionary<int, PdfTag> tags, PdfTag parent)
+        {
+            for (var ancestor = parent; ancestor != null; ancestor = FindCurrentTag(tags, ancestor.Dictionary.Get("P")))
+                yield return ancestor;
+        }
+
+        private static IEnumerable<Tuple<string, string>> InheritedAttributes(ClassicPdf draft, IEnumerable<PdfTag> lineage)
+        {
+            foreach (var ancestor in lineage)
+                foreach (var key in new[] { "A", "C" })
+                {
+                    var entry = ancestor.Dictionary.Get(key);
+                    if (entry != null) yield return Tuple.Create(key, draft.Raw(entry));
+                }
+        }
+
+        private static string EffectiveLanguage(ClassicPdf draft, IEnumerable<PdfTag> lineage)
+        {
+            var language = lineage.Select(tag => tag.Dictionary.Get("Lang")).FirstOrDefault(value => value != null);
+            var effective = draft.Dereference(language ?? draft.Catalog.Get("Lang"));
+            if (effective == null) return null;
+            return DocumentAnalysis.Text(effective) ?? draft.Raw(effective);
+        }
+
+        private static List<PdfValue> StructureChildren(ClassicPdf draft, PdfTag parent)
+        {
+            var kids = parent.Dictionary.Get("K");
+            var resolved = draft.Dereference(kids);
+            var entries = resolved == null ? new PdfValue[0] : resolved.Items != null ? resolved.Items.ToArray() : new[] { kids };
+            if (entries.Length != parent.Children.Count ||
+                !entries.Zip(parent.Children, (reference, child) => ClassicPdf.Same(reference, child.Reference)).All(matches => matches))
+                throw new InvalidDataException("The source and destination must have only indirect structure children.");
+            return entries.ToList();
+        }
+
+        private void ReparentLeaf(PdfTag tag, PdfValue target)
         {
             var currentDictionary = PendingDictionary(tag.Reference, tag.Dictionary);
             var oldParent = ResolveTag(currentDictionary.Get("P"));
@@ -861,21 +974,90 @@ namespace Pagivault.Windows
                 oldParent.Dictionary.Get("S").Text != oldParent.Role || newParent.Dictionary.Get("S").Text != newParent.Role ||
                 !source.CanUseStandardRole(oldParent, oldParent.Role) || !source.CanUseStandardRole(newParent, newParent.Role))
                 throw new InvalidDataException("The destination must be a standard Sect or Div with an explicit sibling array.");
-            var previous = SiblingOrder(oldParent);
-            var next = SiblingOrder(newParent);
+            MoveToContainer(tag, oldParent, newParent, SiblingOrder(oldParent), SiblingOrder(newParent));
+        }
+
+        private void MoveToContainer(PdfTag tag, PdfTag oldParent, PdfTag newParent, List<PdfValue> previous, List<PdfValue> next)
+        {
             int index = previous.FindIndex(item => ClassicPdf.Same(item, tag.Reference));
             if (index < 0 || next.Any(item => ClassicPdf.Same(item, tag.Reference)))
-                throw new InvalidDataException("The structure leaf does not have a unique source membership.");
+                throw new InvalidDataException("The structure tag does not have a unique source membership.");
             previous.RemoveAt(index);
             next.Add(tag.Reference);
             SetSiblingOrder(oldParent, previous);
             SetSiblingOrder(newParent, next);
-            Patch(tag.Reference, tag.Dictionary, "P", DocumentAnalysis.ObjectLabel(newParent.Reference));
-            expectations[tag.Reference.Number + ":P"] = copy =>
+            SetStructureParent(tag.Reference, tag.Dictionary, newParent.Reference);
+        }
+
+        private void SetStructureParent(PdfValue child, PdfValue dictionary, PdfValue parent)
+        {
+            Patch(child, dictionary, "P", DocumentAnalysis.ObjectLabel(parent));
+            expectations[child.Number + ":P"] = copy =>
             {
-                if (!ClassicPdf.Same(copy.Resolve(tag.Reference).Get("P"), newParent.Reference))
+                if (!ClassicPdf.Same(copy.Resolve(child).Get("P"), parent))
                     throw new InvalidDataException("The edited structure parent did not survive reopening.");
             };
+        }
+
+        internal void SplitSection(PdfValue sectionReference, PdfValue anchor)
+        {
+            var draft = Preview();
+            var tags = Flatten(draft.Tags).ToDictionary(tag => tag.Reference.Number);
+            var section = FindCurrentTag(tags, sectionReference);
+            var parent = section == null ? null : FindCurrentTag(tags, section.Dictionary.Get("P"));
+            if (!CanDivideSection(draft, section) || !IsSectionGroup(draft, parent))
+                throw new InvalidDataException("Choose a standard section without section-specific metadata.");
+            var children = StructureChildren(draft, section);
+            int boundary = children.FindIndex(item => ClassicPdf.Same(item, anchor));
+            if (boundary < 1) throw new InvalidDataException("Choose a child after the first child of the section.");
+
+            var siblings = StructureChildren(draft, parent);
+            int position = siblings.FindIndex(item => ClassicPdf.Same(item, sectionReference));
+            if (position < 0) throw new InvalidDataException("The section has no verified sibling position.");
+            draft.RequireOnlyContainerLinks(sectionReference, parent.Reference, children);
+            var following = children.Skip(boundary).ToList();
+            var created = ClassicPdf.Reference(NextNewObjectNumber(), 0);
+            siblings.Insert(position + 1, created);
+            SetSiblingOrder(parent, siblings);
+            SetSiblingOrder(section, children.Take(boundary).ToList());
+            SetSiblingOrder(new PdfTag { Reference = created, Dictionary = section.Dictionary }, following);
+            foreach (var child in following) SetStructureParent(child, draft.Resolve(child), created);
+        }
+
+        internal void MergeSections(PdfValue firstReference, PdfValue secondReference)
+        {
+            var draft = Preview();
+            var tags = Flatten(draft.Tags).ToDictionary(tag => tag.Reference.Number);
+            var first = FindCurrentTag(tags, firstReference);
+            var second = FindCurrentTag(tags, secondReference);
+            var parent = first == null ? null : FindCurrentTag(tags, first.Dictionary.Get("P"));
+            if (!CanDivideSection(draft, first) || !CanDivideSection(draft, second) || !IsSectionGroup(draft, parent) ||
+                first.Role != second.Role || !ClassicPdf.Same(second.Dictionary.Get("P"), parent.Reference))
+                throw new InvalidDataException("Choose two sibling sections with the same standard role and compatible metadata.");
+            if (first.Page != second.Page ||
+                (first.Page < 0 && RawValue(draft, first.Dictionary, "Pg") != RawValue(draft, second.Dictionary, "Pg")) ||
+                new[] { "A", "C", "Lang", "R" }.Any(key => RawValue(draft, first.Dictionary, key) != RawValue(draft, second.Dictionary, key)))
+                throw new InvalidDataException("The sections must share their page association, language and attributes.");
+
+            var siblings = StructureChildren(draft, parent);
+            int position = siblings.FindIndex(item => ClassicPdf.Same(item, firstReference));
+            if (position < 0 || position + 1 >= siblings.Count || !ClassicPdf.Same(siblings[position + 1], secondReference))
+                throw new InvalidDataException("Choose the immediately following section.");
+            var children = StructureChildren(draft, first);
+            var following = StructureChildren(draft, second);
+            draft.RequireOnlyContainerLinks(secondReference, parent.Reference, following);
+            siblings.RemoveAt(position + 1);
+            children.AddRange(following);
+            SetSiblingOrder(parent, siblings);
+            SetSiblingOrder(first, children);
+            foreach (var child in following) SetStructureParent(child, draft.Resolve(child), firstReference);
+            removedContainers.Add(secondReference.Number);
+        }
+
+        private static bool CanDivideSection(ClassicPdf draft, PdfTag tag)
+        {
+            return IsSectionGroup(draft, tag) && tag.Role != "Document" &&
+                !tag.Dictionary.Entries.Keys.Except(new[] { "Type", "S", "P", "Pg", "K", "Lang", "A", "C", "R" }).Any();
         }
 
         private PdfTag ResolveTag(PdfValue reference)
@@ -938,7 +1120,7 @@ namespace Pagivault.Windows
             int index = siblings.FindIndex(item => ClassicPdf.Same(item, container.Reference));
             if (index < 0 || siblings.Count(item => ClassicPdf.Same(item, container.Reference)) != 1)
                 throw new InvalidDataException("The selected container must have a unique sibling position.");
-            preview.RequireOnlyContainerLinks(container.Reference, parent.Reference, null);
+            preview.RequireOnlyContainerLinks(container.Reference, parent.Reference, new PdfValue[0]);
             siblings.RemoveAt(index);
             SetSiblingOrder(parent, siblings);
             removedContainers.Add(container.Reference.Number);
@@ -964,7 +1146,7 @@ namespace Pagivault.Windows
             if (children == null || children.Items == null || children.Items.Count != 1 ||
                 !ClassicPdf.Same(children.Items[0], child.Reference))
                 throw new InvalidDataException("The container must have a direct array with one indirect child reference.");
-            preview.RequireOnlyContainerLinks(wrapper.Reference, parent.Reference, child.Reference);
+            preview.RequireOnlyContainerLinks(wrapper.Reference, parent.Reference, new[] { child.Reference });
             var siblings = SiblingOrder(parent);
             int index = siblings.FindIndex(item => ClassicPdf.Same(item, wrapper.Reference));
             if (index < 0) throw new InvalidDataException("The selected container has no supported sibling position.");

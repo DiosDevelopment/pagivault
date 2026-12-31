@@ -246,6 +246,7 @@ namespace Pagivault.Windows
                 case "speech-preview": return WorkerWire.Json(SemanticPreview.Speech(current, request.Page));
                 case "tagged-order-regions": return WorkerWire.Json(TaggedPageOrder.Read(current, request.Page));
                 case "compare-reading-order": return WorkerWire.Json(ReadingOrderComparison.Read(current, request.Page));
+                case "document-reading-order": return WorkerWire.Json(DocumentOrderReader.Read(current));
                 case "snapshot": return WorkerWire.Json(Snapshot(current));
                 case "object": return WorkerWire.Bytes(Snippet(current.Raw(current.Resolve(ClassicPdf.Reference(request.Number, request.Generation))), 16000));
                 case "objects": return WorkerWire.Json(current.BrowseObjects(request.Page));
@@ -400,6 +401,19 @@ namespace Pagivault.Windows
                     journal.ReplacePageText(change);
                     continue;
                 }
+                if (change.Kind == "replace-tag-roles")
+                {
+                    journal.ReplaceTagRoles(change.FromRole, change.Value);
+                    continue;
+                }
+                if (change.Kind == "split-section" || change.Kind == "merge-sections")
+                {
+                    var first = ClassicPdf.Reference(change.Number, change.Generation);
+                    var second = ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration);
+                    if (change.Kind == "split-section") journal.SplitSection(first, second);
+                    else journal.MergeSections(first, second);
+                    continue;
+                }
                 if (change.Kind == "heading-batch")
                 {
                     foreach (var reference in ClassicPdf.ParseReferences(change.Value, 100))
@@ -436,7 +450,7 @@ namespace Pagivault.Windows
                         journal.EditLinkDescription(tag.Reference, ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration), change.Value); break;
                     case "repair-form-owner": journal.RepairFormOwner(tag,
                         change.TargetNumber == 0 ? null : ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration), change.Mcid); break;
-                    case "reparent-leaf": journal.ReparentLeaf(tag, ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration)); break;
+                    case "reparent-leaf": journal.ReparentTag(tag, ClassicPdf.Reference(change.TargetNumber, change.TargetGeneration)); break;
                     case "wrap-leaf": journal.WrapLeaf(tag, change.Value); break;
                     case "unwrap-container": journal.UnwrapContainer(tag); break;
                     case "remove-empty-container": journal.RemoveEmptyContainer(tag); break;
